@@ -197,5 +197,5 @@ print("OK to publish" if scale > 0 else "WARNING: these are the raw numbers!")
     return { log, slip: log[5], remotes: { [URLS.log]: { branches: { main: log.at(-1) }, tags: {} } } };
   }
 
-  root.Story = { build, visitorLog, chain, put, add, rep, PEOPLE, URLS, CULPRITS, ROUNDS: SLOTS.length, ancestors, short };
+  root.Story = { build, visitorLog, chain, put, add, rep, PEOPLE, URLS, LOG, BEFORE, CULPRITS, ROUNDS: SLOTS.length, ancestors, short };
 })(typeof window === 'undefined' ? globalThis : window);

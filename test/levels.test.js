@@ -1,21 +1,5 @@
 // 照著每一關的提示做，應該能結案；走錯路要有說明；舊存檔要能重播。
-const { test, assert, Story } = require('./helper.js');
-const { World, HOME } = globalThis.Shell, { LEVELS, CHAPTERS } = globalThis.Levels;
-
-function enter(id, round = 0) {
-  const l = LEVELS.find(x => x.id === id), world = l.make(round), w = new World(world.remotes);
-  l.setup.forEach(c => assert.equal(w.run(c).code, 0, c));
-  l.prepare?.(w, world);
-  // 每一步都順便確認判定和旁白不會出錯
-  const go = (...lines) => { let r; for (const c of lines) {
-    if (Array.isArray(c)) { const p = w.resolve(c[0]); w.save(p, c[1](w.stat(p)?.file || '')); r = { out: [], code: 0 }; } else { r = w.run(c); if (r.ask && c.todo) r = w.answer(c.todo(r.ask.text)); }
-    l.goals?.(world, w); l.trouble?.(world, w); if (typeof c === 'string') l.tell?.(c, r, w, world);
-  } return r; };
-  const done = () => l.goals(world, w).map(g => g.done);
-  const trouble = () => l.trouble?.(world, w) || '';
-  return { l, world, w, go, done, trouble };
-}
-const all = d => d.every(Boolean), none = d => d.every(x => !x);
+const { enter, all, none, test, assert, Story, World, HOME, LEVELS, CHAPTERS } = require('./enter.js');
 
 test('關卡齊全，順序由淺入深，欄位完整', () => {
   assert.deepEqual(LEVELS.map(l => l.id), CHAPTERS.flatMap(c => c.levels));

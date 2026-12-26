@@ -24,6 +24,7 @@
       <p id="enote"></p>
       <div class="row"><button type="submit">儲存</button><button type="button" id="ecancel">不儲存，關閉</button></div>
     </form>
+    <div id="choices" role="group" aria-label="這一塊要不要"></div>
     <form id="line" autocomplete="off">
       <label for="cmd" id="prompt">~ $</label>
       <input id="cmd" name="cmd" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" aria-label="輸入指令">
@@ -38,11 +39,16 @@
   </section>
   <section id="answer"></section>
 </main>
-<footer>人物、公司與網址都是虛構的。終端機是模擬的 git，不會動到你的電腦；進度只存在這個瀏覽器。</footer>
+<footer>人物、公司與網址都是虛構的。終端機、git 和 GitHub 都是模擬的，不會動到你的電腦或帳號；進度只存在這個瀏覽器。</footer>
 <script src="src/git.js"></script>
 <script src="src/graph.js"></script>
 <script src="src/commands.js"></script>
+<script src="src/look.js"></script>
+<script src="src/add-patch.js"></script>
 <script src="src/story.js"></script>
+<script src="src/usage.js"></script>
+<script src="src/python.js"></script>
+<script src="src/gh.js"></script>
 <script src="src/help.js"></script>
 <script src="src/shell.js"></script>
 <script src="src/levels.js"></script>

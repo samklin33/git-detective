@@ -46,10 +46,23 @@ test('遠端：推送被拒、fetch、pull 三種做法', () => {
   all('git switch -c topic', 'git push', 'git push -u origin topic', 'git status', 'git switch main', 'git branch -d topic'); put('c.md', 'c\n'); all('git switch -c t2', 'git add .', 'git commit -m C', 'git push -u origin HEAD', 'git switch main', 'git branch -d t2', 'git branch -D t2', 'git branch', 'git switch t2', 'git commit --amend -m C2', 'git push', 'git push --force-with-lease', 'git push origin --delete t2', 'git branch -a', 'git status', 'git checkout -b x origin/main', 'git push origin nope', 'git push nowhere');
 });
 
+test('pull 另一個 branch，以及不寫 -m 的 commit', () => {
+  const { all, put, both } = start();
+  all('git switch -c topic'); put('gates.md', t => t + '- West gate\n'); put('note.md', 'hi\n'); both('git add .');
+  both('git commit', { todo: t => `Add west gate\n\n\nIt opens in May.   \n${t}` }); all('git log -1', 'git push -u origin topic', 'git switch main'); put('rules.md', t => t + 'New rule\n');
+  all('git commit -am "Add rule"', 'git push', 'git switch topic', 'git pull origin main --no-rebase', 'git commit --amend -m Merged', 'git log --oneline --graph', 'git status', 'git pull origin main', 'git pull origin nope', 'git switch main'); put('gates.md', t => t + '- East gate 2\n');
+  all('git commit -am "Add second east gate"', 'git push', 'git switch topic', 'git pull origin main', 'git pull --no-rebase origin main', 'git status', 'git diff', 'git merge --abort', 'git status', 'git pull --rebase origin main', 'git rebase --abort');
+  both('git commit --amend', { todo: t => t.replace(/^.*/, 'Renamed') }); both('git log -2', { deco: true }); put('a.md', 'a\n'); both('git add a.md'); both('git commit', { todo: () => '# nothing\n' }); both('git status');
+});
+
 test('stash', () => {
   const { all, put } = start();
   all('git switch -c autumn'); put('rules.md', t => t.replace('3 times', '1 time')); all('git commit -am "One time"'); put('rules.md', t => t + 'Half do'); put('new.md', 'n\n');
   all('git switch main', 'git checkout main', 'git stash list', 'git stash', 'git stash list', 'git status', 'git log --oneline -2', 'git switch main', 'git stash show', 'git stash pop', 'git status', 'git diff', 'git restore --source HEAD --staged --worktree rules.md', 'git status', 'git stash list', 'git switch autumn', 'git stash pop', 'git stash pop', 'git stash push -m "my note"', 'git stash list', 'git stash apply', 'git restore rules.md', 'git stash drop', 'git stash drop');
   put('gates.md', 'x\n'); all('git add gates.md'); put('rules.md', 'y\n'); all('git status', 'git stash -u', 'git status', 'git stash show', 'git stash pop', 'git status', 'git stash');
   put('rules.md', 'z\n'); all('git stash pop', 'git stash list', 'git log --oneline --graph --all -4');
+});
+
+test('--track：從遠端的 branch 開本機的 branch', () => {
+  const p = start(); p.all('git push origin main:topic', 'git fetch', 'git checkout --track origin/topic', 'git status', 'git switch main', 'git switch -c mine --track origin/topic', 'git branch -vv', 'git switch main', 'git checkout -b other --track origin/topic', 'git checkout -t origin/topic', 'git switch --track origin/nope');
 });

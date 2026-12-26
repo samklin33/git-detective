@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
-for (const f of ['git', 'graph', 'commands', 'story', 'help', 'shell', 'levels']) require(`../src/${f}.js`);
+for (const f of ['git', 'graph', 'commands', 'look', 'add-patch', 'story', 'usage', 'python', 'gh', 'help', 'shell', 'levels']) require(`../src/${f}.js`);
 const { Story, Shell } = globalThis;
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'git-detective-'));
@@ -22,6 +22,7 @@ function real(world) {
   fs.writeFileSync(path.join(home, '.gitconfig'), `[init]\n\tdefaultBranch = main\n[protocol "file"]\n\tallow = always\n[url "file://${srv}/"]\n\tinsteadOf = https://git.whitenoise.example/\n[core]\n\tquotePath = false\n[user]\n\tname = You\n\temail = you@whitenoise.example\n`);
   const make = (name, commits, tags) => {
     const dir = path.join(srv, `${name}.git`);
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
     must(['git', 'init', '-q', dir], root);
     must(['git', 'config', 'receive.denyCurrentBranch', 'ignore'], dir);
     for (const c of commits) {
@@ -38,7 +39,7 @@ function real(world) {
     }
     for (const [t, c] of Object.entries(tags)) must(['git', 'tag', t, c.sha], dir);
   };
-  for (const [url, s] of Object.entries(world.remotes)) make(path.basename(url, '.git'), globalThis.Git.ancestors(s.branches.main).reverse(), s.tags);
+  for (const [url, s] of Object.entries(world.remotes)) make(url.slice('https://git.whitenoise.example/'.length).replace(/\.git$/, ''), globalThis.Git.ancestors(s.branches.main).reverse(), s.tags);
   return { world, home, sh, srv };
 }
 
@@ -65,11 +66,13 @@ function pair(source) {
     const date = `${w.clock} +0800`, extra = { GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date, GIT_EDITOR: 'true' };
     if (todo) {
       const text = todo(mine.ask.text), f = path.join(home, '..', 'todo');
-      fs.writeFileSync(f, text); extra.GIT_SEQUENCE_EDITOR = `cp ${f}`;
+      fs.writeFileSync(f, text); extra[/^git commit/.test(line) ? 'GIT_EDITOR' : 'GIT_SEQUENCE_EDITOR'] = `cp ${f}`;
       const clock = w.clock - 0; w.clock -= 60; const r2 = w.answer(text); assert.equal(w.clock, clock); mine = r2;
     }
     const r = sh(['bash', wrap, cmd], cwd, extra);
-    const got = norm(mine.out.join('\n')), want = norm(r.stdout.replaceAll(home, Shell.HOME).replaceAll(`file://${srv}/`, 'https://git.whitenoise.example/'));
+    // 還沒提交的行，blame 用的是現在時間
+    const same = t => t.replace(/(Not Committed Yet|not\.committed\.yet>?) +[-\d]+ [:\d]+ [+-]\d+/g, '$1 now');
+    const got = same(norm(mine.out.join('\n'))), want = same(norm(r.stdout.replaceAll(home, Shell.HOME).replaceAll(`file://${srv}/`, 'https://git.whitenoise.example/')));
     if (process.env.COLLECT) {      // 除錯用：列出全部差異，不停在第一個
       if (got !== want || mine.code !== r.status) { fs.writeFileSync(path.join(home, '..', 'x'), got); fs.writeFileSync(path.join(home, '..', 'y'), want); console.log(`$$ ${line}   [${mine.code} / ${r.status}]\n${spawnSync('diff', [path.join(home, '..', 'x'), path.join(home, '..', 'y')], { encoding: 'utf8' }).stdout}`); }
       return mine;

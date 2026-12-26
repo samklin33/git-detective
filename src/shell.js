@@ -2,7 +2,8 @@
 (function (root) {
   'use strict';
   const { Repo, GitError, commands, unsupported, isLink, hard } = root.Git;
-  const { USAGE, USE, manual } = root.GitHelp;
+  const { gh, sync, USE: GH_USE } = root.Gh, { python: runPython } = root.Python;
+  const { USE, NOTE, manual, docName } = root.GitHelp, { GIT: USAGE, CODE, ABOUT, ALL, GUIDES, TOPICS } = root.Usage;
   const HOME = '/home/you';
 
   function tokenize(line) {
@@ -33,10 +34,12 @@
     // 時鐘固定從最後一個 commit 之後開始，每個指令走一分鐘，所以重播同一串指令會得到同樣的 commit 編號
     constructor(remotes, { clock } = {}) {
       this.remotes = remotes; this.cwd = HOME; this.repos = new Map(); this.code = 0; this.noise = null; this.history = [];
+      this.config = {};        // git config 設過的其他值
       this.user = { name: 'You', email: 'you@whitenoise.example' };
-      this.clock = clock || Math.max(0, ...Object.values(remotes).flatMap(r => Object.values(r.branches)).map(c => c.ctime)) + 3600;
+      this.clock = clock || Math.max(0, ...Object.values(remotes).flatMap(r => [...Object.values(r.branches).map(c => c.ctime), ...(r.hub?.items || []).flatMap(x => [x.at, ...x.comments.map(m => m.at)])])) + 3600;
       this.log = [];           // 關卡判定用：做過哪些事
-      this.pending = null;     // 等使用者在編輯器裡回答的東西（rebase -i 的清單）
+      this.pending = null;     // 等使用者回答的東西（commit 訊息、rebase -i 的清單、add -p 的問題）
+      this.step = null; this.news = [];       // 關卡的後續發展，以及要告訴玩家的事
     }
 
     clone(url, path, parentRepo = null) {
@@ -44,7 +47,7 @@
       if (!server) throw new GitError(`fatal: repository '${url}' not found`);
       const r = new Repo({ path, url, server, parentRepo }), main = server.branches.main;
       Object.assign(r.remote, server.branches); r.learn(...Object.values(server.branches));
-      for (const [t, c] of Object.entries(server.tags)) if (r.shared.objects.has(c.sha)) r.tags[t] = c;
+      for (const [t, c] of Object.entries(server.tags)) if (r.shared.objects.has(c.sha)) { r.tags[t] = c; if (server.tagInfo?.[t]) r.shared.tagInfo[t] = server.tagInfo[t]; }
       r.branches.main = main; r.shared.upstream.main = 'main';
       hard(r, main.files);
       r.reflog.push({ c: main, msg: `clone: from ${url}` });
@@ -119,20 +122,21 @@
 
     run(line) {
       this.history.push(line); this.pending = null; this.clock += TICK;
-      let out = [], stdin = null, skip = false, ask = null, open = null;
+      let out = [], stdin = null, skip = false, ask = null, open = null, break_ = false;
       const fail = (msg, code) => { this.code = code; return { out: msg.split('\n'), code }; };
       let toks;
       try { toks = tokenize(line); } catch (e) { return fail(e.message, e.code); }
       if (toks.some(t => t.op === '<')) return fail('【沙盒】這裡不支援 <。', 1);
       let cur = [], file = null;
       const flush = op => {
+        if (break_) return;      // 還在等回答，後面的指令先不做
         if (!cur.length) { if (op || file) { out.push(`bash: syntax error near unexpected token \`${op || 'newline'}'`); this.code = 2; skip = true; } return; }
         const args = cur, to = file; cur = []; file = null;
         if (!skip) {
           const r = this.exec(args, stdin, op === '|' || !!to);
           this.code = r.code;
           if (r.clear) out = [];
-          if (r.ask) ask = r.ask;
+          if (r.ask) { ask = r.ask; out.push(...r.out); break_ = true; return; }
           if (r.open) open = r.open;
           if (to && !r.code) {
             try {
@@ -153,16 +157,20 @@
       }
       flush(null);
       this.pending = ask;
+      this.settle();
       return { out, code: this.code, ask, open };
     }
+    // 每做完一步：遠端跑檢查，關卡裡的其他人也可以有動作
+    settle() { const all = () => { for (const s of Object.values(this.remotes)) sync(s, this.clock); }; all(); if (!this.pending && this.step) { this.step(); all(); } }
     // 使用者在編輯器裡按了儲存
     answer(text) {
       const ask = this.pending; this.pending = null; this.clock += TICK;
       if (!ask) return { out: [], code: 0 };
       const r = this.guard(() => ask.done(text));
-      this.code = r.code; return r;
+      if (r.ask) this.pending = r.ask;
+      this.code = r.code; this.settle(); return r;
     }
-    save(path, text) { this.clock += TICK; this.write(path, text); this.log.push({ save: path }); }
+    save(path, text) { this.clock += TICK; this.write(path, text); this.log.push({ save: path }); this.settle(); }
 
     guard(fn) {
       try {
@@ -185,7 +193,9 @@
       const prev = before.split(/\s+/);
       if (!before) pool = Object.keys(SHELL);
       else if (before === 'git' || before === 'git help') pool = [...Object.keys(commands), 'clone', 'init', ...(before === 'git' ? ['help', '--help'] : [])];
-      else if (before === 'git bisect') pool = ['start', 'good', 'bad', 'reset', 'log', 'run'];
+      else if (before === 'git bisect') pool = ['start', 'good', 'bad', 'skip', 'reset', 'log', 'run'];
+      else if (prev[0] === 'gh' && prev.length < 3) pool = [...new Set(Object.keys(GH_USE).filter(k => prev.length === 1 || k.startsWith(`${prev[1]} `)).map(k => k.split(' ')[prev.length - 1])), ...(word.startsWith('-') ? ['--help'] : [])];
+      else if (prev[0] === 'gh' && word.startsWith('-')) pool = [...(GH_USE[`${prev[1]} ${prev[2]}`]?.flags || []).map(f => `--${f}`), '--help'];
       else if (before === 'git submodule') pool = ['status', 'init', 'update'];
       else if (before === 'git stash') pool = ['push', 'pop', 'list', 'show', 'apply', 'drop'];
       else if (before === 'git worktree') pool = ['add', 'list', 'remove'];
@@ -196,7 +206,7 @@
         const repo = this.repoAt(this.cwd);
         if (prev[0] === 'git' && repo) pool.push('HEAD', ...Object.keys(repo.branches), ...Object.keys(repo.tags), ...Object.keys(repo.remote).map(b => `origin/${b}`));
         const opts = { submodule: ['--init'], log: ['--oneline', '--stat', '--reverse', '--graph', '--all'], commit: ['--amend', '--no-edit', '--message'], restore: ['--staged', '--source'], reset: ['--soft', '--mixed', '--hard'], diff: ['--staged', '--stat'],
-          pull: ['--rebase', '--no-rebase', '--ff-only'], rebase: ['--interactive', '--continue', '--abort', '--skip'], merge: ['--abort', '--continue', '--no-ff'], push: ['--set-upstream', '--force-with-lease'], rm: ['--cached'], 'cherry-pick': ['--continue', '--abort'], revert: ['--continue', '--abort', '--no-edit'] };
+          pull: ['--rebase', '--no-rebase', '--ff-only'], rebase: ['--interactive', '--continue', '--abort', '--skip'], merge: ['--abort', '--continue', '--no-ff'], push: ['--set-upstream', '--force-with-lease'], rm: ['--cached'], add: ['--patch', '--all'], branch: ['--merged', '--contains', '--set-upstream-to'], fetch: ['--prune', '--tags'], tag: ['--annotate', '--list'], blame: ['--date=short'], 'cherry-pick': ['--continue', '--abort'], revert: ['--continue', '--abort', '--no-edit'] };
         if (prev[0] === 'git' && word.startsWith('-')) pool = [...(opts[prev[1]] || []), ...(prev.length === 2 ? ['--help'] : [])];
       }
       const hit = pool.filter(p => p.startsWith(word));
@@ -293,20 +303,20 @@
         return { out: ['Monthly visitors', `noise scale = ${pyFloat(s)}`, s > 0 ? 'OK to publish' : 'WARNING: these are the raw numbers!'], code: 0 };
       } catch (e) { return crash(e); }
     }
-    throw unsupported(`執行 ${name}（只能跑 check.py 和 report.py）`);
+    if (path.slice(0, path.lastIndexOf('/')) !== repo.path) throw unsupported('執行子資料夾裡的程式');
+    const r = runPython(repo.files, name, args.slice(1), { dir: repo.path, path: file, read: f => w.stat(w.resolve(f))?.file ?? null });
+    w.log.push({ ran: name, args: args.slice(1), at: repo.at, clean: repo.clean, path: repo.path, out: r.out, code: r.code });
+    return r;
   }
-
-  const NOT_YET = ['blame', 'mv', 'clean', 'subtree', 'am', 'apply', 'archive', 'notes', 'grep', 'shortlog', 'sparse-checkout', 'gc', 'fsck', 'cat-file', 'range-diff', 'filter-branch', 'maintenance'];
 
   // git <指令> --help：真 git 會打開整本手冊，這裡印官方的用法摘要，再附上手冊連結
   function manualPage(name) {
     if (name === 'git') name = '';
-    if (!Object.hasOwn(USAGE, name)) {
-      if (NOT_YET.includes(name)) return [`【沙盒】這裡還不能用 git ${name}。官方手冊：${manual(name)}`];
-      throw new GitError(`No manual entry for git${name ? `-${name}` : ''}`, 16);
-    }
-    const tail = !name ? ['【沙盒】看單一指令：git <指令> --help。沙盒能用的全部指令：help'] : [`【沙盒】這裡能用：${USE[name].length ? USE[name].join('　') : `git ${name}（不加選項）`}`];
-    return [...USAGE[name].split('\n'), '', ...tail, `官方手冊：${manual(name)}`];
+    const link = `官方手冊：${manual(name)}`;
+    if (Object.hasOwn(GUIDES, name)) return [`${docName(name)} - ${GUIDES[name]}`, '', `【沙盒】這是一篇說明文章，不是指令。`, link];
+    if (name && !Object.hasOwn(ABOUT, name)) throw new GitError(`No manual entry for git${name ? `-${name}` : ''}`, 16);
+    const can = !name ? ['【沙盒】全部指令：git help -a。看單一指令：git <指令> --help。這裡能執行的：help'] : name === 'help' ? ['【沙盒】這裡能用：git help <指令>　git help -a　git help -g'] : !USE[name] ? ['【沙盒】這裡不能執行這個指令，只能查用法。'] : [`【沙盒】這裡能用：${USE[name].length ? USE[name].join('　') : `git ${name}（不加選項）`}`, ...(NOTE[name] ? [`【沙盒】${NOTE[name]}`] : [])];
+    return [...(name ? [`${docName(name)} - ${ABOUT[name]}`, ''] : []), ...(USAGE[name] ? [...USAGE[name].split('\n'), ''] : []), ...can, link];
   }
 
   function git(w, args) {
@@ -314,9 +324,16 @@
     if (args[0] === '-C') { cwd = w.resolve(args[1]); args = args.slice(2); if (!w.stat(cwd)?.dir) throw new GitError(`fatal: cannot change to '${args[1]}': No such file or directory`); }
     const [sub, ...rest] = args;
     if (!sub) return { out: USAGE[''].split('\n'), code: 1 };
-    if (['help', '--help', '-h'].includes(sub)) return manualPage(rest.find(a => !a.startsWith('-')) || '');
+    if (['help', '--help', '-h'].includes(sub)) {
+      if (rest.some(a => ['-a', '--all'].includes(a))) return [...ALL.split('\n'), '', '【沙盒】每一個都可以用 git <指令> --help 查用法。這裡能執行的：help'];
+      if (rest.some(a => ['-g', '--guides'].includes(a))) return TOPICS.split('\n');
+      if (rest[0] === '-h') return { out: USAGE.help.split('\n'), code: 129 };
+      return manualPage(rest.find(a => !a.startsWith('-')) || (rest[0] === '--help' ? 'help' : ''));
+    }
     if (rest[0] === '--help') return manualPage(sub);
-    if (rest.length === 1 && rest[0] === '-h' && Object.hasOwn(USAGE, sub)) return { out: USAGE[sub].split('\n'), code: sub === 'submodule' ? 0 : 129 };
+    if (rest.length === 1 && rest[0] === '-h' && Object.hasOwn(USAGE, sub)) return { out: USAGE[sub].split('\n'), code: CODE[sub] ?? 129 };
+    const alias = w.config[`alias.${sub}`];
+    if (alias && !Object.hasOwn(ABOUT, sub)) { if (alias.startsWith('!')) throw unsupported('用 ! 開頭的 alias'); return git(w, [...tokenize(alias).map(t => t.t), ...rest]); }
     if (sub === '--version') return ['git version 2.43.0 (sandbox)'];
     if (sub === 'clone') {
       const flags = rest.filter(a => a.startsWith('-')), pos = rest.filter(a => !a.startsWith('-'));
@@ -340,7 +357,7 @@
       if (!w.isTop(path)) throw new GitError('【沙盒】請在家目錄（cd ~）用 git init <資料夾名> 開新的 repo。', 1);
       w.init(path); return [`Initialized empty Git repository in ${path}/.git/`];
     }
-    if (NOT_YET.includes(sub)) throw unsupported(`git ${sub}`);
+    if (!Object.hasOwn(commands, sub) && Object.hasOwn(ABOUT, sub)) throw new GitError(`【沙盒】這裡不能執行 git ${sub}。輸入 git ${sub} --help 看它的用法，或輸入 help 看能執行的指令。`, 1);
     if (!Object.hasOwn(commands, sub)) throw new GitError(`git: '${sub}' is not a git command. See 'git --help'.`, 1);
     const repo = w.repoAt(cwd);
     if (!repo) throw new GitError('fatal: not a git repository (or any of the parent directories): .git');
@@ -350,12 +367,13 @@
   const HELP = [
     '看檔案　　ls [-a]　cd　pwd　cat　grep　head　tail　wc',
     '改檔案　　edit <檔案> 打開編輯器　echo 文字 >> 檔案　rm　touch',
-    '記錄　　　git status　add　commit　restore　rm　diff　log　show　revert',
-    '分頭行動　git branch　switch　merge　stash　fetch　pull　push',
-    '查案　　　git log -S　worktree　bisect',
+    '記錄　　　git status　add [-p]　commit　restore　rm　mv　clean　diff　log　show　revert',
+    '分頭行動　git branch　switch　merge　stash　fetch　pull　push　tag',
+    '查案　　　git log -S　blame　grep　shortlog　worktree　bisect',
     '進階　　　git reset　reflog　cherry-pick　rebase　submodule',
+    '第六章　　gh issue　gh pr　gh run　（輸入 gh 看全部）',
     '執行　　　python3 <檔案>',
-    '查用法　　git <指令> --help　官方說明，以及這裡支援哪些寫法',
+    '查用法　　git <指令> --help　gh <指令> --help　官方說明，以及這裡支援哪些寫法',
     '操作　　　Tab 補完，↑ ↓ 叫出舊指令，點輸出裡的編號可以貼到輸入列',
   ];
 
@@ -372,7 +390,7 @@
   };
 
   const SHELL = {
-    git,
+    git, gh,
     rm(w, args) {
       const flags = args.filter(a => a.startsWith('-')).join(''), pos = args.filter(a => !a.startsWith('-')), rec = /r/i.test(flags), force = flags.includes('f');
       if (!pos.length) throw new GitError('rm: missing operand', 1);

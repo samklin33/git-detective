@@ -1,4 +1,4 @@
-// 十五個關卡：章節、文字、提示與判定。歷史資料在 story.js。
+// 前四章的十五關：文字、提示與判定。歷史資料在 story.js。後兩章在 levels-later.js 和 levels-github.js。
 (function (root) {
   'use strict';
   const { build, visitorLog, URLS, PEOPLE } = root.Story;
@@ -581,5 +581,21 @@
     },
   ];
 
-  root.Levels = { CHAPTERS, LEVELS };
+  // 開始一關：建好遠端、抓下來、擺好現場。畫面和測試都從這裡進去
+  function begin(l, round = 0, first = false) {
+    const world = l.make(round, first), w = new root.Shell.World(world.remotes);
+    for (const c of first && l.firstSetup || l.setup) { const r = w.run(c); if (r.code) throw new Error(`劇本錯誤：${c}\n${r.out.join('\n')}`); }
+    w.history = []; l.prepare?.(w, world);
+    if (l.step) { w.step = () => l.step(world, w); w.settle(); }
+    return { world, w };
+  }
+  // 時間往後跳，期間別人在 main 上做了這些 commit
+  function skip(w, url, days, list = []) {
+    const s = w.remotes[url], start = w.clock;
+    list.forEach((step, i) => { s.branches.main = root.Story.after(s.branches.main, step, start + Math.floor(days * 86400 * (i + 1) / (list.length + 1))); });
+    w.clock = start + days * 86400;
+    return s.branches.main;
+  }
+
+  root.Levels = { CHAPTERS, LEVELS, begin, tools: { skip, log, text, head, noisy, MARKS, cloneLog, LOG, BOX } };
 })(typeof window === 'undefined' ? globalThis : window);

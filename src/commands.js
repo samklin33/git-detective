@@ -3,7 +3,7 @@
   'use strict';
   const {
     SUB, entrySha, isLink, treeEntries, makeCommit, GitError, unsupported, walk, ancestors, isAncestor, mergeBase,
-    short, line1, plural, fmtDate, textOf, toLines, changed, patch, stat, modes, inPath, mergeTrees, combined, ignored,
+    short, line1, plural, fmtDate, textOf, toLines, changed, entries, patch, stat, modes, inPath, mergeTrees, ignored, makeTag,
   } = root.Git;
   const eq = (a, b) => (a === undefined) === (b === undefined) && textOf(a) === textOf(b);
   const has = (o, k) => Object.hasOwn(o, k);
@@ -109,6 +109,15 @@
     return [`Your branch and 'origin/${name}' have diverged,`, `and have ${ahead} and ${behind} different commits each, respectively.`, ...(advice ? ['  (use "git pull" if you want to integrate the remote branch with yours)'] : [])];
   }
 
+  // branch -v 和 status -sb 用的「ahead 1, behind 2」
+  function distance(repo, name) {
+    const up = repo.shared.upstream[name], far = repo.remote[up], here = repo.branches[name];
+    if (!up || !here) return '';
+    if (!far) return 'gone';
+    const A = new Set(ancestors(here)), B = new Set(ancestors(far)), ahead = [...A].filter(c => !B.has(c)).length, behind = [...B].filter(c => !A.has(c)).length;
+    return [ahead && `ahead ${ahead}`, behind && `behind ${behind}`].filter(Boolean).join(', ');
+  }
+
   // ---------- 操作進行到一半 ----------
   const markDone = repo => { repo.op = null; };
   function stopped(repo, m, labels) {
@@ -148,7 +157,28 @@
   }
   const headName = repo => repo.head.branch || repo.at.sha;
 
+  // 衝突時整個檔案用其中一邊的版本
+  function takeSide(repo, list, side) {
+    for (const f of list) if (repo.conflicts[f] && repo.conflicts[f][side] === undefined) throw new GitError(`error: path '${f}' does not have ${side === 'ours' ? 'our' : 'their'} version`, 1);
+    const n = list.filter(f => repo.conflicts[f] || !eq(repo.files[f], repo.index[f])).length;
+    for (const f of list) repo.files[f] = repo.conflicts[f] ? repo.conflicts[f][side] : repo.index[f];
+    return n;
+  }
   function move(repo, args, verb, ctx) {
+    const side = verb === 'checkout' && args.find(a => a === '--ours' || a === '--theirs');
+    if (side) {
+      const pos = args.filter(a => a !== side && a !== '--'), pool = [...new Set([...Object.keys(repo.index), ...Object.keys(repo.conflicts)])];
+      only('checkout', flagsOf(pos), []);
+      const list = pos.flatMap(p => { const hit = matches(pool, repoPath(repo, ctx.cwd, p)); if (!hit.length) throw new GitError(`error: pathspec '${p}' did not match any file(s) known to git`, 1); return hit; });
+      if (!list.length) throw new GitError(`fatal: '--ours/--theirs' cannot be used with switching branches`);
+      const n = takeSide(repo, list, side.slice(2)); return args.includes('--') ? [] : [`Updated ${plural(n, 'path')} from the index`];
+    }
+    // --track origin/x：從遠端的 branch 開一個本機的。加上 -b 就用自己的名字，不加就同名
+    const far = args.find(x => x.startsWith('origin/'));
+    if (far && args.some(x => x === '--track' || x === '-t')) {
+      const rest = args.filter(x => x !== '--track' && x !== '-t'), up = far.slice(7);
+      return move(repo, rest.length === 1 ? [verb === 'switch' ? '-c' : '-b', up, far] : rest, verb, ctx);
+    }
     const cut = args.indexOf('--');
     // git checkout [<版本>] -- <檔案>
     if (verb === 'checkout') {
@@ -231,7 +261,7 @@
   }
   // 離開 detached HEAD：如果有 commit 沒被任何 branch 指到，git 會提醒
   function leaving(repo, c) {
-    const kept = new Set(walk([...Object.values(repo.branches), ...Object.values(repo.remote), ...Object.values(repo.tags), repo.at]));
+    const kept = new Set(walk([...Object.values(repo.branches), ...Object.values(repo.remote), ...Object.values(repo.tags), ...repo.stash.slice(0, 1).map(s => s.c), repo.at]));
     const lost = ancestors(c).filter(x => !kept.has(x));
     if (!lost.length) return [`Previous HEAD position was ${line1(c)}`];
     const n = lost.length;
@@ -240,6 +270,7 @@
   }
 
   // ---------- status ----------
+  const moves = (repo, files) => { const pick = t => Object.fromEntries(files.filter(f => f in t).map(f => [f, t[f]])); return files.length ? entries(pick(repo.tree), pick(repo.index)) : []; };
   const EMPTY_PICK = ['The previous cherry-pick is now empty, possibly due to conflict resolution.', 'If you wish to commit it anyway, use:', '', '    git commit --allow-empty', '', "Otherwise, please use 'git cherry-pick --skip'"];
   function statusLines(repo, { committing = false, amend = false } = {}) {
     const out = [], op = repo.op, U = Object.keys(repo.conflicts).sort();
@@ -268,7 +299,7 @@
     const S = amend ? [] : repo.staged, W = repo.unstaged, N = repo.untracked, sub = repo.sub;
     if (loose && !W.includes(SUB)) W.push(SUB);
     const unstage = repo.at ? '  (use "git restore --staged <file>..." to unstage)' : '  (use "git rm --cached <file>..." to unstage)';
-    if (S.length) out.push('Changes to be committed:', ...(hintStaged ? [unstage] : []), ...S.map(f => indent(kind(repo.tree, repo.index, f) + f)), '');
+    if (S.length) out.push('Changes to be committed:', ...(hintStaged ? [unstage] : []), ...moves(repo, S).map(e => indent(e.score ? `renamed:    ${e.from} -> ${e.f}` : kind(repo.tree, repo.index, e.f) + e.f)), '');
     if (U.length) {
       const gone = U.some(f => repo.conflicts[f].ours === undefined || repo.conflicts[f].theirs === undefined);
       const say = c => (c.base === undefined ? 'both added:      ' : c.ours === undefined ? 'deleted by us:   ' : c.theirs === undefined ? 'deleted by them: ' : 'both modified:   ');
@@ -289,23 +320,24 @@
   }
 
   // ---------- 套用一個 commit 的改動（cherry-pick / revert / rebase 共用） ----------
-  function pickTree(repo, c, label, reverse = false) {
-    if (c.parents.length > 1) throw unsupported('搬移或還原合併 commit');
-    const m = reverse ? mergeTrees(c.files, repo.tree, parentFiles(c), ['HEAD', `parent of ${label}`]) : mergeTrees(parentFiles(c), repo.tree, c.files, ['HEAD', label]);
+  function pickTree(repo, c, label, reverse = false, line = 1) {
+    const from = c.parents.length ? c.parents[line - 1].files : {};
+    const m = reverse ? mergeTrees(c.files, repo.tree, from, ['HEAD', `parent of ${label}`]) : mergeTrees(from, repo.tree, c.files, ['HEAD', label]);
     applyMerge(repo, m);
     return m;
   }
   const pickLabel = c => `${short(c.sha)} (${c.subject})`;
   const authorOf = c => ({ name: c.name, email: c.email, time: c.time });
 
-  function sequence(repo, type, list, ctx) {       // cherry-pick 與 revert
+  function sequence(repo, type, list, ctx, { line = 0, note = false } = {}) {       // cherry-pick 與 revert
     const out = [];
     while (list.length) {
       const c = list.shift();
-      const msg = type === 'revert' ? `${/^Revert "(?!Revert ")/.test(c.subject) ? c.subject.replace('Revert', 'Reapply') : `Revert "${c.subject}"`}\n\nThis reverts commit ${c.sha}.` : c.msg;
-      repo.op = { type, commit: c, msg, rest: list, back: repo.op?.back || repo.at };
+      if (c.parents.length > 1 && !line || line > c.parents.length) { repo.op = null; throw new GitError(`error: ${!line ? `commit ${c.sha} is a merge but no -m option was given.` : `commit ${c.sha} does not have parent ${line}`}\nfatal: ${type} failed`); }
+      const msg = type === 'revert' ? `${/^Revert "(?!Revert ")/.test(c.subject) ? c.subject.replace('Revert', 'Reapply') : `Revert "${c.subject}"`}\n\nThis reverts commit ${c.sha}${c.parents.length > 1 ? `, reversing\nchanges made to ${c.parents[line - 1].sha}` : ''}.` : note ? `${c.msg}${/\n\n(?:(?:[\w-]+: .*|\(cherry picked from commit .*\))\n?)+$/.test(c.msg) ? '\n' : '\n\n'}(cherry picked from commit ${c.sha})` : c.msg;
+      repo.op = { type, commit: c, msg, rest: list, how: { line, note }, back: repo.op?.back || repo.at };
       let m;
-      try { m = pickTree(repo, c, pickLabel(c), type === 'revert'); } catch (e) {
+      try { m = pickTree(repo, c, pickLabel(c), type === 'revert', line || 1); } catch (e) {
         repo.op = null;
         throw e instanceof GitError && e.code === 1 ? new GitError([...out, e.message.replace(/\nAborting$/, ''), 'Aborting', `fatal: ${type} failed`].join('\n').replace(/Please commit[^\n]*merge\./, 'Please commit your changes or stash them before you merge.'), 128) : e;
       }
@@ -330,8 +362,10 @@
   }
   function sequencer(type) {
     return (repo, args, ctx) => {
+      let line = 0; const at = args.findIndex(a => a === '-m' || a === '--mainline');
+      if (at >= 0) { line = +args[at + 1]; if (!(line > 0)) throw new GitError(args[at + 1] === undefined ? "error: switch `m' requires a value" : 'error: option `mainline\' expects a number greater than zero', 129); args = args.filter((_, i) => i !== at && i !== at + 1); }
       const flags = flagsOf(args), revs = args.filter(a => !flags.includes(a)), op = repo.op?.type === type || args.includes('--abort') && ['cherry-pick', 'revert'].includes(repo.op?.type) ? repo.op : null;
-      only(type, flags, ['--continue', '--abort', '--skip', '--no-edit']);
+      only(type, flags, ['--continue', '--abort', '--skip', '--no-edit', ...(type === 'cherry-pick' ? ['-x'] : [])]);
       const verb = flags.find(f => ['--continue', '--abort', '--skip'].includes(f));
       if (verb) {
         if (!op) throw new GitError(verb === '--skip' ? `error: no ${type} in progress\nfatal: ${type} failed` : `error: no cherry-pick or revert in progress\nfatal: ${type} failed`);
@@ -342,7 +376,7 @@
           if (!changed(repo.tree, repo.index).length) return { out: [...(type === 'cherry-pick' ? EMPTY_PICK : []), ...statusLines(repo, { committing: true })], code: 1 };
           out = finishPick(repo, ctx);
         }
-        const next = sequence(repo, type, op.rest, ctx);
+        const next = sequence(repo, type, op.rest, ctx, op.how);
         return Array.isArray(next) ? [...out, ...next] : next;
       }
       if (!revs.length) throw new GitError(`usage: git ${type} [--edit] [-n] [-m <parent-number>] [-s] [-x] [--ff]`, 129);
@@ -353,22 +387,24 @@
         const c = repo.find(r); if (!c) throw new GitError(`fatal: bad revision '${r}'`); return [c];
       });
       if (!repo.clean && repo.staged.length) throw new GitError(`error: your local changes would be overwritten by ${type}.\nhint: commit your changes or stash them to proceed.\nfatal: ${type} failed`);
-      return sequence(repo, type, list, ctx);
+      return sequence(repo, type, list, ctx, { line, note: flags.includes('-x') });
     };
   }
   const stillUnmerged = repo => ['error: Committing is not possible because you have unmerged files.', "hint: Fix them up in the work tree, and then use 'git add/rm <file>'", 'hint: as appropriate to mark resolution and make a commit.', 'fatal: Exiting because of an unresolved conflict.'];
 
   // ---------- merge ----------
-  function mergeInto(repo, c, name, ctx, { noFf = false, ffOnly = false, msg = null, pull = null } = {}) {
+  function mergeInto(repo, c, name, ctx, { of = 'main', noFf = false, ffOnly = false, msg = null, pull = null, squash = false } = {}) {
     const why = pull || `merge ${name}`;
     if (repo.op || Object.keys(repo.conflicts).length) {
       if (Object.keys(repo.conflicts).length) throw new GitError("error: Merging is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.");
       throw new GitError('fatal: You have not concluded your merge (MERGE_HEAD exists).\nPlease, commit your changes before you merge.');
     }
-    if (isAncestor(c, repo.at)) return ['Already up to date.'];
+    if (squash && noFf) throw new GitError("fatal: options '--squash' and '--no-ff.' cannot be used together");
+    if (isAncestor(c, repo.at)) return [`Already up to date.${squash ? ' (nothing to squash)' : ''}`];
     if (isAncestor(repo.at, c) && !noFf) {
       const from = repo.at, out = [`Updating ${short(from.sha)}..${short(c.sha)}`];
       try { goTo(repo, c, 'merge'); } catch (e) { throw new GitError([...out, e.message].join('\n'), e.code); }
+      if (squash) return [...out, 'Fast-forward', 'Squash commit -- not updating HEAD', ...stat(from.files, c.files), ...modes(from.files, c.files)];
       repo.orig = from; repo.setTip(c, `${why}: Fast-forward`);
       return [...out, 'Fast-forward', ...stat(from.files, c.files), ...modes(from.files, c.files)];
     }
@@ -376,7 +412,12 @@
     if (repo.staged.length) throw new GitError(['error: Your local changes to the following files would be overwritten by merge:', `  ${repo.staged.join(' ')}`, 'Merge with strategy ort failed.'].join('\n'), 2);
     const base = mergeBase(repo.at, c), m = mergeTrees(base ? base.files : {}, repo.tree, c.files, ['HEAD', pull ? c.sha : name]);
     try { applyMerge(repo, m); } catch (e) { throw e.code === 1 ? new GitError(`${e.message}\nMerge with strategy ort failed.`, 2) : e; }
-    const kind = pull ? `branch 'main' of ${repo.url.replace(/\.git$/, '')}` : has(repo.branches, name) ? `branch '${name}'` : name.startsWith('origin/') ? `remote-tracking branch '${name}'` : repo.tags[name] ? `tag '${name}'` : `commit '${name}'`;
+    if (squash) {
+      if (Object.keys(m.conflicts).length) throw new GitError([...m.msgs, 'Squash commit -- not updating HEAD', 'Automatic merge failed; fix conflicts and then commit the result.'].join('\n'), 1);
+      return [...m.msgs, 'Automatic merge went well; stopped before committing as requested', 'Squash commit -- not updating HEAD'];
+    }
+    if (repo.shared.tagInfo[name]) { hard(repo, repo.tree); throw unsupported('合併有說明的 tag。可以寫 git merge <commit 編號>'); }
+    const kind = pull ? `branch '${of}' of ${repo.url.replace(/\.git$/, '')}` : has(repo.branches, name) ? `branch '${name}'` : name.startsWith('origin/') ? `remote-tracking branch '${name}'` : repo.tags[name] ? `tag '${name}'` : `commit '${name}'`;
     const text = msg || `Merge ${kind}${repo.head.branch === 'main' ? '' : ` into ${repo.head.branch || 'HEAD'}`}`;
     repo.orig = repo.at;
     if (Object.keys(m.conflicts).length) {
@@ -390,15 +431,20 @@
 
   // ---------- rebase ----------
   const TODO_HELP = ['', '# 一行一個 commit，最上面最舊，會由上往下重做。', '# p, pick    保留這個 commit', '# s, squash  併進上一個 commit，兩段訊息都留', '# f, fixup   併進上一個 commit，丟掉這段訊息', '# d, drop    拿掉這個 commit（刪掉整行也一樣）', '# 也可以搬動整行來調整順序。'];
-  function startRebase(repo, upstreamName, onto, ctx, { interactive = false, why = 'rebase' } = {}) {
+  const patchId = c => patch(parentFiles(c), c.files).filter(l => !/^index /.test(l)).map(l => l.replace(/^@@.*/, '@@').replace(/\s/g, '')).join('\n');
+  function startRebase(repo, upstreamName, onto, ctx, { interactive = false, why = 'rebase', base = onto } = {}) {
     if (repo.op) throw unsupported('在另一個操作進行到一半時開始 rebase');
     const verb = why === 'rebase' ? 'rebase' : 'pull with rebase';
     if (repo.unstaged.some(f => f !== SUB)) throw new GitError([`error: cannot ${verb}: You have unstaged changes.`, ...(repo.staged.length ? ['error: additionally, your index contains uncommitted changes.'] : []), 'error: Please commit or stash them.'].join('\n'), 1);
     if (repo.staged.length) throw new GitError(`error: cannot ${verb}: Your index contains uncommitted changes.\nerror: Please commit or stash them.`, why === 'rebase' ? 1 : 128);
     if (!repo.head.branch) throw unsupported('在 detached HEAD 上 rebase');
-    const list = walk([repo.at], { stop: new Set(ancestors(onto)) }).filter(c => c.parents.length < 2).reverse();
-    if (!interactive && isAncestor(onto, repo.at)) return [`Current branch ${repo.head.branch} is up to date.`];
+    let list = walk([repo.at], { stop: new Set(ancestors(base)) }).filter(c => c.parents.length < 2).reverse();
+    if (!interactive && base === onto && isAncestor(onto, repo.at)) return [`Current branch ${repo.head.branch} is up to date.`];
     if (!list.length && interactive) throw new GitError('error: nothing to do', 1);
+    // 上游已經有一模一樣的修改（例如被 cherry-pick 過去），就不用再做一次
+    const theirs = new Set(walk([base], { stop: new Set(ancestors(repo.at)) }).filter(c => c.parents.length < 2).map(patchId)), again = list.filter(c => theirs.has(patchId(c)));
+    list = list.filter(c => !again.includes(c));
+    const says = again.length ? [...again.map(c => `warning: skipped previously applied commit ${short(c.sha)}`), 'hint: use --reapply-cherry-picks to include skipped commits', 'hint: Disable this message with "git config advice.skippedCherryPicks false"'] : [];
     const go = todo => {
       const branch = repo.head.branch, orig = repo.at;
       repo.orig = orig;
@@ -411,7 +457,7 @@
       goTo(repo, op.start || onto);
       repo.moveHead({ commit: op.start || onto, label: short(onto.sha), from: onto }, `${why} (start): checkout ${upstreamName}`);
       repo.op = op;
-      return runRebase(repo, ctx);
+      try { return [...says, ...runRebase(repo, ctx)]; } catch (e) { if (e instanceof GitError && says.length) e.message = [...says, e.message].join('\n'); throw e; }
     };
     const todo = list.map(c => ({ act: 'pick', c }));
     if (!interactive) return go(todo);
@@ -466,32 +512,36 @@
   }
 
   // ---------- 遠端 ----------
-  function fetchAll(repo, ctx) {
+  function fetchAll(repo, ctx, { prune = false, one = null, tags = false } = {}) {
     const s = repo.server, rows = [];
     if (!s) throw new GitError("fatal: No remote repository specified.  Please, specify either a URL or a\nremote name from which new revisions should be fetched.");
-    for (const b of Object.keys(s.branches).sort()) {
+    if (one && !has(s.branches, one)) throw new GitError(`fatal: couldn't find remote ref ${one}`);
+    if (one) rows.push([' * branch           ', one, '', 'FETCH_HEAD']);
+    else if (prune) for (const b of Object.keys(repo.remote).sort()) if (!has(s.branches, b)) { delete repo.remote[b]; rows.push([' - [deleted]        ', '(none)', '', `origin/${b}`]); }
+    for (const b of one ? [one] : Object.keys(s.branches).sort()) {
       const now = s.branches[b], old = repo.remote[b];
       if (old === now) continue;
       repo.learn(now);
       rows.push(!old ? [' * [new branch]     ', b, ''] : isAncestor(old, now) ? [`   ${short(old.sha)}..${short(now.sha)} `, b, ''] : [` + ${short(old.sha)}...${short(now.sha)}`, b, '  (forced update)']);
       repo.remote[b] = now;
     }
-    for (const t of Object.keys(s.tags)) if (!repo.tags[t] && repo.shared.objects.has(s.tags[t].sha)) { repo.tags[t] = s.tags[t]; rows.push([' * [new tag]        ', t, '', t]); }
+    for (const t of Object.keys(s.tags)) if (!repo.tags[t] && (!one || tags) && (tags || repo.shared.objects.has(s.tags[t].sha))) { repo.learn(s.tags[t]); repo.tags[t] = s.tags[t]; if (s.tagInfo?.[t]) repo.shared.tagInfo[t] = s.tagInfo[t]; rows.push([' * [new tag]        ', t, '', t]); }
     if (!rows.length) return [];
     const w = Math.max(10, ...rows.map(r => r[1].length));
     ctx.world.log.push({ fetch: repo.path });
     return [`From ${repo.url.replace(/\.git$/, '')}`, ...rows.map(([a, b, tail, tag]) => `${a} ${b.padEnd(w)} -> ${tag || `origin/${b}`}${tail}`)];
   }
+  const giveTag = (repo, s, t) => { s.tags[t] = repo.tags[t]; if (repo.shared.tagInfo[t]) (s.tagInfo ||= {})[t] = repo.shared.tagInfo[t]; };
   function pushTo(repo, args, ctx) {
     const flags = flagsOf(args), pos = args.filter(a => !flags.includes(a));
     only('push', flags, ['-u', '--set-upstream', '-f', '--force', '--force-with-lease', '--delete', '-d', '--tags']);
-    const s = repo.server, force = flags.some(f => ['-f', '--force', '--force-with-lease'].includes(f)), setUp = flags.some(f => ['-u', '--set-upstream'].includes(f));
+    const s = repo.server, force = flags.some(f => ['-f', '--force', '--force-with-lease'].includes(f)); let setUp = flags.some(f => ['-u', '--set-upstream'].includes(f));
     if (!s) throw new GitError("fatal: No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n");
     if (pos[0] && pos[0] !== 'origin') throw new GitError(`fatal: '${pos[0]}' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.`);
     const b = repo.head.branch, to = `To ${repo.url}`;
     if (flags.includes('--tags')) {
       const fresh = Object.keys(repo.tags).filter(t => s.tags[t] !== repo.tags[t]);
-      fresh.forEach(t => { s.tags[t] = repo.tags[t]; });
+      fresh.forEach(t => giveTag(repo, s, t));
       return fresh.length ? [to, ...fresh.sort().map(t => ` * [new tag]         ${t} -> ${t}`)] : ['Everything up-to-date'];
     }
     if (flags.includes('--delete') || flags.includes('-d')) {
@@ -505,6 +555,7 @@
     if (!src) {
       if (!b) throw new GitError("fatal: You are not currently on a branch.\nTo push the history leading to the current (detached HEAD)\nstate now, use\n\n    git push origin HEAD:<name-of-remote-branch>\n");
       const up = repo.shared.upstream[b];
+      if (!up && ctx.world.config['push.autosetupremote'] === 'true') setUp = true;
       if (!up && !setUp) throw new GitError(`fatal: The current branch ${b} has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream origin ${b}\n\nTo have this happen automatically for branches without a tracking\nupstream, see 'push.autoSetupRemote' in 'git help config'.\n`);
       if (up && up !== b) throw unsupported('推到名字不同的遠端 branch');
       src = b; dst = b;
@@ -513,7 +564,7 @@
     dst = dst.replace(/^refs\/heads\//, '');
     const c = repo.find(src || '-');
     if (!c) throw new GitError(`error: src refspec ${src} does not match any\nerror: failed to push some refs to '${repo.url}'`, 1);
-    if (repo.tags[src] && !has(repo.branches, src)) { const isNew = s.tags[src] !== c; s.tags[src] = c; return isNew ? [to, ` * [new tag]         ${src} -> ${src}`] : ['Everything up-to-date']; }
+    if (repo.tags[src] && !has(repo.branches, src)) { const isNew = s.tags[src] !== c; giveTag(repo, s, src); return isNew ? [to, ` * [new tag]         ${src} -> ${src}`] : ['Everything up-to-date']; }
     const old = s.branches[dst], tail = setUp ? [`branch '${b}' set up to track 'origin/${dst}'.`] : [];
     if (setUp && b) repo.shared.upstream[b] = dst;
     if (old === c) { repo.remote[dst] = c; return [...tail, 'Everything up-to-date']; }
@@ -526,28 +577,42 @@
       const behind = src === b || src === 'HEAD';
       fail('non-fast-forward', [behind ? 'hint: Updates were rejected because the tip of your current branch is behind' : 'hint: Updates were rejected because a pushed branch tip is behind its remote', ...(behind ? ['hint: its remote counterpart. If you want to integrate the remote changes,', "hint: use 'git pull' before pushing again."] : ['hint: counterpart. If you want to integrate the remote changes, use \'git pull\'', 'hint: before pushing again.']), "hint: See the 'Note about fast-forwards' in 'git push --help' for details."]);
     }
+    if (s.hub?.protect && dst === 'main') {
+      ctx.world.log.push({ refused: repo.path });
+      throw new GitError(['remote: error: GH006: Protected branch update failed for refs/heads/main.', 'remote: ', 'remote: - Changes must be made through a pull request.', to, ` ! [remote rejected] ${src} -> main (protected branch hook declined)`, `error: failed to push some refs to '${repo.url}'`].join('\n'), 1);
+    }
+    const visit = s.hub && !old ? ['remote: ', `remote: Create a pull request for '${dst}' on GitHub by visiting:`, `remote:      ${s.hub.url}/pull/new/${dst}`, 'remote: '] : [];
     s.branches[dst] = c; repo.remote[dst] = c;
     ctx.world.log.push({ push: c, path: repo.path, dst, lost: ff ? [] : ancestors(old).filter(x => !isAncestor(x, c)) });
-    return [to, !old ? ` * [new branch]      ${src} -> ${dst}` : ff ? `   ${short(old.sha)}..${short(c.sha)}  ${src} -> ${dst}` : ` + ${short(old.sha)}...${short(c.sha)} ${src} -> ${dst} (forced update)`, ...tail];
+    return [...visit, to, !old ? ` * [new branch]      ${src} -> ${dst}` : ff ? `   ${short(old.sha)}..${short(c.sha)}  ${src} -> ${dst}` : ` + ${short(old.sha)}...${short(c.sha)} ${src} -> ${dst} (forced update)`, ...tail];
   }
 
   // ---------- 指令表 ----------
   const commands = {
     status(repo, args) {
-      if (args.length && ['-s', '--short'].includes(args[0])) {
-        const work = repo.work, l = (a, b, f) => (a[f] === undefined ? 'A' : b[f] === undefined ? 'D' : 'M'), rows = {};
-        for (const f of repo.staged) rows[f] = l(repo.tree, repo.index, f) + ' ';
+      const flags = flagsOf(args);
+      if (args.length > flags.length) throw unsupported('git status 後面接檔名');
+      only('status', flags, ['-s', '--short', '-b', '--branch', '-sb', '-bs', '--porcelain']);
+      if (flags.length && !flags.every(f => ['-b', '--branch'].includes(f))) {
+        const work = repo.work, l = (a, b, f) => (a[f] === undefined ? 'A' : b[f] === undefined ? 'D' : 'M'), rows = {}, was = {};
+        for (const e of moves(repo, repo.staged)) { rows[e.f] = `${e.score ? 'R' : l(repo.tree, repo.index, e.f)} `; if (e.score) was[e.f] = `${e.from} -> `; }
         for (const f of repo.unstaged) rows[f] = (rows[f]?.[0] || ' ') + l(repo.index, work, f);
         for (const [f, c] of Object.entries(repo.conflicts)) rows[f] = c.base === undefined ? 'AA' : c.ours === undefined ? 'DU' : c.theirs === undefined ? 'UD' : 'UU';
-        return [...Object.keys(rows).sort().map(f => `${rows[f]} ${f}`), ...repo.untracked.map(f => `?? ${f}`)];
+        const up = repo.shared.upstream[repo.head.branch], gap = distance(repo, repo.head.branch);
+        const top = !flags.some(f => /b/.test(f)) ? [] : [!repo.head.branch ? '## HEAD (no branch)' : `## ${repo.at ? '' : 'No commits yet on '}${repo.head.branch}${up ? `...origin/${up}${gap ? ` [${gap}]` : ''}` : ''}`];
+        return [...top, ...Object.keys(rows).sort().map(f => `${rows[f]} ${was[f] || ''}${f}`), ...repo.untracked.map(f => `?? ${f}`)];
       }
-      if (args.length) throw unsupported(`git status ${args[0]}`);
       return statusLines(repo);
     },
 
     add(repo, args, ctx) {
       const flags = flagsOf(args), pos = args.filter(a => a !== '--' && !flags.includes(a));
-      only('add', flags, ['-A', '--all', '-u', '--update', '-f', '--force']);
+      only('add', flags, ['-A', '--all', '-u', '--update', '-f', '--force', '-p', '--patch']);
+      if (flags.some(f => ['-p', '--patch'].includes(f))) {
+        const work = repo.work, paths = pos.map(p => repoPath(repo, ctx.cwd, p));
+        for (const [i, r] of paths.entries()) if (r && !matches([...Object.keys(repo.index), ...Object.keys(repo.files)], r).length) throw new GitError(`fatal: pathspec '${pos[i]}' did not match any files`);
+        return root.Git.addPatch(repo, paths, work, (f, text) => { if (text === undefined) delete repo.index[f]; else repo.index[f] = text; });
+      }
       const all = flags.some(f => ['-A', '--all'].includes(f)), upd = flags.some(f => ['-u', '--update'].includes(f)), force = flags.some(f => ['-f', '--force'].includes(f));
       if (!pos.length && !all && !upd) return ['Nothing specified, nothing added.', "hint: Maybe you wanted to say 'git add .'?", 'hint: Turn this message off by running', 'hint: "git config advice.addEmptyPathspec false"'];
       const rules = repo.rules, work = repo.work, pool = [...new Set([...Object.keys(repo.index), ...Object.keys(work), ...Object.keys(repo.conflicts)])];
@@ -566,7 +631,7 @@
     },
 
     commit(repo, args, ctx) {
-      let msgs = [], all = false, amend = false, noEdit = false, empty = false; const paths = [];
+      let was = null; const msgs = [], paths = []; let all = false, amend = false, noEdit = false, empty = false, sign = false, quiet = false;
       for (let i = 0; i < args.length; i++) {
         const a = args[i]; let m;
         if (a === '-m' || a === '--message') { if (args[i + 1] === undefined) throw new GitError("error: switch `m' requires a value", 129); msgs.push(args[++i]); }
@@ -575,23 +640,50 @@
         else if (a === '--amend') amend = true;
         else if (a === '--no-edit') noEdit = true;
         else if (a === '--allow-empty') empty = true;
+        else if (a === '-s' || a === '--signoff') sign = true;
+        else if (a === '-q' || a === '--quiet') quiet = true;
+        else if (a === '--') continue;
+        else if (a === '--fixup' || (m = /^--fixup=(.+)$/.exec(a))) { const c = repo.rev(m ? m[1] : args[++i] || ''); msgs.push(`fixup! ${c.subject}`); }
         else if (a.startsWith('-')) throw unsupported(`git commit ${a}`);
         else paths.push(a);
       }
-      if (paths.length) throw unsupported('在 git commit 後面直接寫檔名。先用 git add 選檔案');
-      const op = repo.op;
+      const op = repo.op, say = r => (quiet ? [] : r);
+      let keep = null;      // git commit <檔案>：只提交這些檔案，其他已暫存的留著
+      if (paths.length) {
+        if (all) throw new GitError(`fatal: paths '${paths[0]} ...' with -a does not make sense`);
+        if (op) throw new GitError(`fatal: cannot do a partial commit during a ${op.type}.`);
+        const w = repo.work, list = [], pool = [...new Set([...Object.keys(repo.index), ...Object.keys(repo.tree)])];
+        for (const p of paths) { const hit = matches(pool, repoPath(repo, ctx.cwd, p)); if (!hit.length) throw new GitError(`error: pathspec '${p}' did not match any file(s) known to git`, 1); list.push(...hit); }
+        for (const f of list) stage(repo, f, w);
+        keep = repo.index; repo.index = { ...repo.tree };
+        for (const f of list) if (keep[f] === undefined) delete repo.index[f]; else repo.index[f] = keep[f];
+      }
+      try { return finish(); } finally { if (keep) repo.index = keep; }
+      // 沒有寫 -m 就打開編輯器，存檔之後帶著訊息再做一次
+      function write(text) {
+        if (was) repo.index = was;
+        const status = statusLines(repo, { committing: true }).map(l => (l ? `# ${l}` : '#')).join('\n');
+        return { out: [], code: 0, ask: { title: 'commit 訊息', note: '第一行寫改了什麼，空一行之後寫為什麼。# 開頭的行不會記進去。', gaveUp: 'Aborting commit due to empty commit message.', text: `${text}\n\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n${status}\n`, done: t => {
+          const body = t.split('\n').filter(l => !l.startsWith('#')).map(l => l.trimEnd()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+          if (!body) throw new GitError('Aborting commit due to empty commit message.', 1);
+          return commands.commit(repo, [...args.filter(a => a !== '--'), '-m', body], ctx);
+        } } };
+      }
+      function finish() {
+      was = Object.keys(repo.conflicts).length ? null : { ...repo.index };
       if (all) { const w = repo.work; for (const f of [...Object.keys(repo.index), ...Object.keys(repo.conflicts)]) stage(repo, f, w); }
       if (Object.keys(repo.conflicts).length) throw new GitError([...Object.keys(repo.conflicts).sort().map(f => `U\t${f}`), ...stillUnmerged(repo)].join('\n'));
       let msg = msgs.join('\n\n').trim();
+      const signed = t => { const line = `Signed-off-by: ${ctx.world.user.name} <${ctx.world.user.email}>`; return !sign || t.endsWith(line) ? t : `${t}${/\n\n(?:[\w-]+: .*\n?)+$/.test(t) ? '\n' : '\n\n'}${line}`; };
       if (msgs.length && !msg) throw new GitError('Aborting commit due to empty commit message.', 1);
       if (amend) {
         if (!repo.at) throw new GitError('fatal: You have nothing to amend.');
         if (op) throw new GitError(`fatal: You are in the middle of a ${op.type} -- cannot amend.`);
-        if (!msg && !noEdit) throw new GitError('【沙盒】這裡沒有文字編輯器可以改訊息。用 git commit --amend -m "新訊息"，或加 --no-edit 沿用原訊息。', 1);
+        if (!msg && !noEdit) return write(repo.at.msg);
         if (!empty && repo.at.parents.length === 1 && !changed(parentFiles(repo.at), repo.index).length) return { out: ['You asked to amend the most recent commit, but doing so would make', 'it empty. You can repeat your command with --allow-empty, or you can', 'remove the commit entirely with "git reset HEAD^".', ...statusLines(repo, { committing: true, amend: true })], code: 1 };
-        const old = repo.at, c = record(repo, ctx, { msg: msg || old.msg, parents: old.parents, author: authorOf(old), why: `commit (amend): ${(msg || old.msg).split('\n')[0]}` });
+        const old = repo.at, c = record(repo, ctx, { msg: signed(msg || old.msg), parents: old.parents, author: authorOf(old), why: `commit (amend): ${(msg || old.msg).split('\n')[0]}` });
         ctx.world.log.push({ amend: old, as: c });
-        return report(repo, c, { date: true });
+        return say(report(repo, c, { date: true }));
       }
       const nothing = !changed(repo.tree, repo.index).length;
       if (nothing && !empty && op?.type !== 'merge') return { out: [...(op?.type === 'cherry-pick' ? EMPTY_PICK : []), ...statusLines(repo, { committing: true })], code: 1 };
@@ -599,13 +691,15 @@
         msg = op.type === 'rebase' ? op.current?.c.msg : op.msg;
         if (noEdit && op.clash) msg += `\n\n# Conflicts:\n${op.clash.map(f => `#\t${f}`).join('\n')}`;      // 有開編輯器時 git 才會拿掉 # 開頭的行
       }
-      if (!msg) throw new GitError('【沙盒】這裡沒有文字編輯器可以寫訊息。用 git commit -m "訊息"。', 1);
+      if (!msg) return write('');
+      msg = signed(msg);
       const first = msg.split('\n')[0];
       const parents = op?.type === 'merge' ? [repo.at, op.head] : repo.at ? [repo.at] : [];
       const src = op?.type === 'cherry-pick' ? op.commit : op?.type === 'rebase' ? op.current?.c : null;
       const c = record(repo, ctx, { msg, parents, author: src ? authorOf(src) : undefined, why: `commit${!repo.at ? ' (initial)' : op?.type === 'merge' ? ' (merge)' : op?.type === 'cherry-pick' ? ' (cherry-pick)' : ''}: ${first}` });
       if (op?.type === 'rebase') op.current = null; else if (op) { const rest = op.rest; markDone(repo); if (rest?.length) repo.op = { ...op, rest }; }
-      return report(repo, c, { date: !!src });
+      return say(report(repo, c, { date: !!src }));
+      }
     },
 
     rm(repo, args, ctx) {
@@ -629,10 +723,11 @@
     },
 
     restore(repo, args, ctx) {
-      let source = null, staged = false, work = false; const pos = [];
+      let source = null, staged = false, work = false, side = null; const pos = [];
       for (let i = 0; i < args.length; i++) {
         const a = args[i]; let m;
         if (a === '--staged' || a === '-S') staged = true; else if (a === '--worktree' || a === '-W') work = true;
+        else if (a === '--ours' || a === '--theirs') side = a.slice(2);
         else if (a === '-s' || a === '--source') source = args[++i]; else if ((m = /^--source=(.+)$/.exec(a))) source = m[1];
         else if (a === '--') continue; else if (a.startsWith('-')) throw unsupported(`git restore ${a}`); else pos.push(a);
       }
@@ -645,6 +740,7 @@
         if (!hit.length) throw new GitError(`error: pathspec '${p}' did not match any file(s) known to git`, 1);
         list.push(...hit);
       }
+      if (side) { if (staged || source) throw unsupported(`git restore --${side} 搭配 --staged 或 --source`); takeSide(repo, list, side); return []; }
       for (const f of list) if (repo.conflicts[f] && !staged && !source) throw new GitError(`error: path '${f}' is unmerged`, 1);
       for (const f of list) {
         if (staged) { if (src[f] === undefined) delete repo.index[f]; else repo.index[f] = src[f]; delete repo.conflicts[f]; }
@@ -672,121 +768,37 @@
       if (mode === '--hard') hard(repo, c.files); else if (mode === '--mixed') { repo.index = { ...c.files }; repo.conflicts = {}; }
       repo.orig = old;
       repo.setTip(c, `reset: moving to ${name}`);
-      if (mode !== '--soft' && repo.op && repo.op.type !== 'rebase') markDone(repo);
+      if (repo.op && repo.op.type !== 'rebase') markDone(repo);
       ctx.world.log.push({ reset: c, from: old, mode });
       return mode === '--hard' ? [`HEAD is now at ${line1(c)}`] : mode === '--mixed' ? say(loose()) : [];
-    },
-
-    log(repo, args, ctx) {
-      const o = { rest: [] };
-      for (let i = 0; i < args.length; i++) {
-        const a = args[i]; let m;
-        if (a === '--') { o.rest.push(...args.slice(i)); break; }
-        if (a === '--oneline') o.oneline = true;
-        else if (a === '--stat') o.stat = true;
-        else if (a === '-p' || a === '--patch') o.patch = true;
-        else if (a === '--reverse') o.reverse = true;
-        else if (a === '--graph') o.graph = true;
-        else if (a === '--all') o.all = true;
-        else if (a === '--merges') o.merges = true;
-        else if (a === '--no-merges') o.merges = false;
-        else if (a === '--decorate') continue;
-        else if (a === '-n' || a === '--max-count') o.max = +args[++i];
-        else if ((m = /^(?:-n|-|--max-count=)(\d+)$/.exec(a))) o.max = +m[1];
-        else if (a === '-S') { if (args[i + 1] === undefined) throw new GitError("error: switch `S' requires a value", 129); o.pick = args[++i]; }
-        else if (a.startsWith('-S')) o.pick = a.slice(2);
-        else if ((m = /^--author=(.+)$/.exec(a))) o.author = m[1];
-        else if ((m = /^--grep=(.+)$/.exec(a))) o.grep = m[1];
-        else if (a.startsWith('-')) throw unsupported(`git log ${a}`);
-        else o.rest.push(a);
-      }
-      if (o.graph && (!o.oneline || o.stat || o.patch)) throw unsupported('--graph 搭配 --oneline 以外的格式。試試 git log --oneline --graph --all');
-      const { revs, paths } = splitPaths(repo, ctx.cwd, o.rest);
-      if (!repo.at && !revs.length && !o.all) throw new GitError(`fatal: your current branch '${repo.head.branch}' does not have any commits yet`);
-      const stop = new Set(), tips = [];
-      if (o.all) tips.push(...Object.keys(repo.branches).sort().map(b => repo.branches[b]), ...Object.values(repo.remote), repo.stash[0]?.c, ...Object.values(repo.tags), repo.at);
-      for (const r of revs) {
-        if (r.includes('...')) throw unsupported('git log A...B');
-        if (r.includes('..')) { const [x, y] = r.split('..'); ancestors(repo.rev(x || 'HEAD')).forEach(c => stop.add(c)); tips.push(repo.rev(y || 'HEAD')); }
-        else if (r.startsWith('^')) ancestors(repo.rev(r.slice(1))).forEach(c => stop.add(c)); else tips.push(repo.rev(r));
-      }
-      if (!tips.length) tips.push(repo.rev('HEAD'));
-      const same = (c, p) => !changed(p ? p.files : {}, c.files, paths).length;
-      const follow = paths.length ? c => { const twin = c.parents.length > 1 && c.parents.find(p => same(c, p)); return twin ? [twin] : c.parents; } : undefined;
-      let list = walk(tips.filter(Boolean), { stop, follow });
-      const count = (files, s) => Object.fromEntries(Object.keys(files).filter(f => inPath(f, paths)).map(f => [f, textOf(files[f]).split(s).length - 1]));
-      const moved = c => { const a = count(parentFiles(c), o.pick), b = count(c.files, o.pick); return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(f => (a[f] || 0) !== (b[f] || 0)); };
-      list = list.filter(c => (!paths.length || (c.parents.length > 1 ? c.parents.every(p => !same(c, p)) : !same(c, c.parent)))
-        && (o.merges === undefined || (c.parents.length > 1) === o.merges)
-        && (!o.author || `${c.name} <${c.email}>`.includes(o.author)) && (!o.grep || c.msg.includes(o.grep))
-        && (o.pick === undefined || (c.parents.length < 2 && moved(c).length)));
-      if (o.graph) {
-        if (paths.length || o.author || o.grep || o.pick !== undefined || o.merges !== undefined || o.reverse) throw unsupported('--graph 搭配篩選條件');
-        list = root.gitTopo(list); if (o.max !== undefined) list = list.slice(0, o.max);
-        return root.gitGraph(list, c => `${short(c.sha)}${repo.deco(c)} ${c.subject}`);
-      }
-      if (o.max !== undefined) list = list.slice(0, o.max);
-      if (o.reverse) list.reverse();
-      const out = [];
-      list.forEach((c, i) => {
-        if (o.oneline) out.push(`${short(c.sha)}${repo.deco(c)} ${c.subject}`);
-        else { if (i) out.push(''); out.push(...header(repo, c)); }
-        if (c.parents.length > 1) return;
-        const gap = o.oneline ? [] : [''], limit = o.pick !== undefined ? moved(c) : paths, s = stat(parentFiles(c), c.files, limit);
-        if (o.stat && s.length) out.push(...gap, ...s);
-        if (o.patch && s.length) out.push(...(o.stat ? [''] : gap), ...patch(parentFiles(c), c.files, limit));
-      });
-      return out;
-    },
-
-    show(repo, args, ctx) {
-      const flags = flagsOf(args);
-      only('show', flags, ['--stat', '--oneline', '-p', '--patch', '-s', '--no-patch', '--decorate']);
-      const rest = args.filter(a => !flags.includes(a)), target = rest[0] || 'HEAD';
-      if (target.includes(':')) {
-        const [r, p] = target.split(':'), files = r ? repo.rev(r).files : repo.index, v = files[p];
-        if (v === undefined) throw new GitError(p in repo.files ? `fatal: path '${p}' exists on disk, but not in '${r}'` : `fatal: path '${p}' does not exist in '${r}'`);
-        if (isLink(v)) throw new GitError(`fatal: bad object ${target}`);
-        return toLines(v);
-      }
-      const { revs, paths } = splitPaths(repo, ctx.cwd, rest);
-      const c = repo.rev(revs[0] || 'HEAD'), one = flags.includes('--oneline');
-      const out = one ? [`${short(c.sha)}${repo.deco(c)} ${c.subject}`] : header(repo, c);
-      if (flags.includes('-s') || flags.includes('--no-patch')) return out;
-      let body;
-      if (c.parents.length > 1 && !flags.includes('--stat')) {
-        const [a, b] = c.parents;
-        body = Object.keys(c.files).sort().filter(f => inPath(f, paths) && !isLink(c.files[f]) && !eq(a.files[f], c.files[f]) && !eq(b.files[f], c.files[f])).flatMap(f => combined(f, a.files[f], b.files[f], c.files[f], short(entrySha(c.files[f]))));
-        return body.length ? [...out, '', ...body] : one ? out : [...out, ''];
-      }
-      body = (flags.includes('--stat') ? stat : patch)(parentFiles(c), c.files, paths);
-      return body.length ? [...out, ...(one ? [] : ['']), ...body] : out;
-    },
-
-    diff(repo, args, ctx) {
-      const flags = flagsOf(args), staged = flags.some(f => ['--staged', '--cached'].includes(f));
-      only('diff', flags, ['--stat', '--staged', '--cached', '--name-only']);
-      let { revs, paths } = splitPaths(repo, ctx.cwd, args.filter(a => !flags.includes(a)));
-      if (revs[0]?.includes('...')) { const [x, y] = revs[0].split('...').map(r => repo.rev(r || 'HEAD')); revs = [mergeBase(x, y).sha, y.sha]; }
-      else if (revs[0]?.includes('..')) revs = revs[0].split('..').map(r => r || 'HEAD');
-      const known = new Set([...Object.keys(repo.index), ...(revs[0] ? Object.keys(repo.rev(revs[0]).files) : [])]);
-      const work = Object.fromEntries(Object.entries(repo.work).filter(([f]) => known.has(f)));
-      const a = revs[0] ? repo.rev(revs[0]).files : staged ? repo.tree : repo.index, b = revs[1] ? repo.rev(revs[1]).files : staged ? repo.index : work;
-      if (flags.includes('--name-only')) return changed(a, b, paths);
-      const U = !revs.length ? Object.keys(repo.conflicts).filter(f => inPath(f, paths)).sort() : [];
-      if (!U.length) return (flags.includes('--stat') ? stat : patch)(a, b, paths);
-      if (flags.includes('--stat')) throw unsupported('衝突時的 git diff --stat');
-      const both = f => !staged && repo.conflicts[f] && repo.conflicts[f].ours !== undefined && repo.conflicts[f].theirs !== undefined;
-      return [...U.filter(both).flatMap(f => combined(f, repo.conflicts[f].ours, repo.conflicts[f].theirs, repo.files[f] ?? '', '0000000')),
-        ...[...new Set([...U.filter(f => !both(f)), ...changed(a, b, paths).filter(f => !repo.conflicts[f])])].sort().flatMap(f => (repo.conflicts[f] ? [`* Unmerged path ${f}`] : patch(a, b, [f])))];
     },
 
     checkout(repo, args, ctx) { return move(repo, args, 'checkout', ctx); },
     switch(repo, args, ctx) { return move(repo, args, 'switch', ctx); },
 
     branch(repo, args) {
+      // --merged、--contains 這幾個後面可以接一個版本
+      const keep = []; let up = null, filtered = false;
+      const rest = []; for (let i = 0; i < args.length; i++) {
+        const m = /^(--merged|--no-merged|--contains|--no-contains)(?:=(.+))?$/.exec(args[i]), u = /^(?:-u|--set-upstream-to(?:=(.+))?)$/.exec(args[i]);
+        if (m) {
+          const name = m[2] || (args[i + 1] && !args[i + 1].startsWith('-') ? args[++i] : 'HEAD'), c = repo.find(name); filtered = true;
+          if (!c) throw new GitError(`${/merged/.test(m[1]) ? 'fatal' : 'error'}: malformed object name ${name}`, /merged/.test(m[1]) ? 128 : 129);
+          keep.push({ '--merged': x => isAncestor(x, c), '--no-merged': x => !isAncestor(x, c), '--contains': x => isAncestor(c, x), '--no-contains': x => !isAncestor(c, x) }[m[1]]);
+        } else if (u) { up = u[1] || args[++i]; if (!up) throw new GitError("error: option `set-upstream-to' requires a value", 129); } else rest.push(args[i]);
+      }
+      args = rest;
       const flags = flagsOf(args), names = args.filter(a => !flags.includes(a));
-      only('branch', flags, ['-a', '--all', '-r', '--list', '--show-current', '-d', '-D', '--delete', '-m', '-v', '-vv']);
+      only('branch', flags, ['-a', '--all', '-r', '--remotes', '-l', '--list', '--show-current', '-d', '-D', '--delete', '-m', '--move', '-v', '-vv', '--verbose', '--unset-upstream']);
+      if (up !== null || flags.includes('--unset-upstream')) {
+        const b = names[0] || repo.head.branch, far = /^origin\/(.+)$/.exec(up || '');
+        if (!b) throw new GitError(`fatal: could not ${up === null ? 'unset upstream' : 'set upstream'} of HEAD ${up === null ? '' : `to ${up} `}when it does not point to any branch.`);
+        if (!has(repo.branches, b)) throw new GitError(`fatal: branch '${b}' does not exist`);
+        if (up === null) { if (!repo.shared.upstream[b]) throw new GitError(`fatal: branch '${b}' has no upstream information`); delete repo.shared.upstream[b]; return []; }
+        if (!far && has(repo.branches, up)) throw unsupported('把本地的 branch 設成上游');
+        if (!far || !has(repo.remote, far[1])) throw new GitError([`fatal: the requested upstream branch '${up}' does not exist`, 'hint: ', 'hint: If you are planning on basing your work on an upstream', 'hint: branch that already exists at the remote, you may need to', 'hint: run "git fetch" to retrieve it.', 'hint: ', 'hint: If you are planning to push out a new local branch that', 'hint: will track its remote counterpart, you may want to use', 'hint: "git push -u" to set the upstream config as you push.', 'hint: Disable this message with "git config advice.setUpstreamFailure false"'].join('\n'));
+        repo.shared.upstream[b] = far[1]; return [`branch '${b}' set up to track '${up}'.`];
+      }
       if (flags.includes('--show-current')) return repo.head.branch ? [repo.head.branch] : [];
       if (flags.some(f => ['-d', '-D', '--delete'].includes(f))) {
         if (!names.length) throw new GitError('fatal: branch name required');
@@ -803,7 +815,7 @@
           return [...warn, `Deleted branch ${n} (was ${short(c.sha)}).`];
         });
       }
-      if (flags.includes('-m')) {
+      if (flags.some(f => ['-m', '--move'].includes(f))) {
         const [a, b] = names.length > 1 ? names : [repo.head.branch, names[0]];
         if (!has(repo.branches, a || '')) throw new GitError(`error: refname refs/heads/${a} not found\nfatal: Branch rename failed`);
         branchStart(repo, b, a); repo.branches[b] = repo.branches[a]; delete repo.branches[a];
@@ -811,33 +823,59 @@
         repo.shared.trees.forEach(t => { if (t.head.branch === a) t.head = { branch: b }; });
         return [];
       }
-      if (names.length && !flags.includes('--list')) return newBranch(repo, names[0], names[1]);
-      if (flags.some(f => ['-v', '-vv'].includes(f))) throw unsupported('git branch -v。可以用 git log --oneline --graph --all 看全部 branch');
-      const out = [];
-      if (!args.includes('-r')) {
-        if (!repo.head.branch) out.push(repo.op?.type === 'rebase' ? `* (no branch, rebasing ${repo.op.branch})` : repo.bisect ? `* (no branch, bisect started on ${repo.bisect.from.branch || short(repo.bisect.from.commit.sha)})` : repo.head.label ? `* (HEAD detached ${repo.head.from === repo.at ? 'at' : 'from'} ${repo.head.label})` : '* (no branch)');
-        for (const b of Object.keys(repo.branches).sort()) out.push(`${b === repo.head.branch ? '*' : repo.usedBy(b) && repo.usedBy(b) !== repo ? '+' : ' '} ${b}`);
+      const listing = filtered || flags.some(f => ['-l', '--list'].includes(f)), far = flags.some(f => ['-r', '--remotes'].includes(f)), wordy = flags.includes('-vv') ? 2 : flags.some(f => ['-v', '--verbose'].includes(f)) ? 1 : 0;
+      if (names.length && !listing) return newBranch(repo, names[0], names[1]);
+      const rows = [], ok = (n, c) => keep.every(f => f(c)) && (!names.length || names.some(p => new RegExp(`^${p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`).test(n)));
+      if (!far) {
+        if (!repo.head.branch && ok('', repo.at)) rows.push(['*', repo.op?.type === 'rebase' ? `(no branch, rebasing ${repo.op.branch})` : repo.bisect ? `(no branch, bisect started on ${repo.bisect.from.branch || short(repo.bisect.from.commit.sha)})` : repo.head.label ? `(HEAD detached ${repo.head.from === repo.at ? 'at' : 'from'} ${repo.head.label})` : '(no branch)', repo.at]);
+        for (const b of Object.keys(repo.branches).sort()) if (ok(b, repo.branches[b])) { const u = repo.usedBy(b); rows.push([b === repo.head.branch ? '*' : u && u !== repo ? '+' : ' ', b, repo.branches[b], b, u && u !== repo ? u.path : null]); }
       }
-      const p = args.includes('-r') ? '' : 'remotes/';
-      if (args.some(a => ['-a', '--all', '-r'].includes(a)) && repo.remote.main) out.push(...['HEAD -> origin/main', ...Object.keys(repo.remote)].sort().map(b => `  ${p}origin/${b}`));
+      const p = far ? '' : 'remotes/';
+      if ((far || flags.some(f => ['-a', '--all'].includes(f))) && repo.remote.main) for (const b of ['HEAD', ...Object.keys(repo.remote)].sort()) { const c = repo.remote[b === 'HEAD' ? 'main' : b]; if (ok(`origin/${b}`, c)) rows.push([' ', `${p}origin/${b}`, c, null, null, b === 'HEAD' ? 'origin/main' : null]); }
+      const wide = Math.max(0, ...rows.map(r => r[1].length));
+      const out = rows.map(([mark, n, c, b, path, link]) => {
+        if (!wordy) return `${mark} ${n}${link ? ` -> ${link}` : ''}`;
+        if (link) return `${mark} ${n.padEnd(wide)} -> ${link}`;
+        const d = b ? distance(repo, b) : '', to = b && repo.shared.upstream[b];
+        return `${mark} ${n.padEnd(wide)} ${short(c.sha)} ${path && wordy === 2 ? `(${path}) ` : ''}${wordy === 2 && to ? `[origin/${to}${d ? `: ${d}` : ''}] ` : d ? `[${d}] ` : ''}${c.subject}`;
+      });
       return out;
     },
 
-    tag(repo, args) {
-      const flags = flagsOf(args), pos = args.filter(a => !flags.includes(a));
-      only('tag', flags, ['-l', '--list', '-d', '--delete']);
-      if (flags.some(f => f === '-d' || f === '--delete')) return pos.map(t => { if (!has(repo.tags, t)) throw new GitError(`error: tag '${t}' not found.`, 1); const c = repo.tags[t]; delete repo.tags[t]; return `Deleted tag '${t}' (was ${short(c.sha)})`; });
-      if (!pos.length || flags.length) return Object.keys(repo.tags).sort();
-      if (has(repo.tags, pos[0])) throw new GitError(`fatal: tag '${pos[0]}' already exists`);
+    tag(repo, args, ctx) {
+      const msgs = [], rest = []; let has2 = false, filter = null;
+      for (let i = 0; i < args.length; i++) {
+        const m = /^(?:-m|--message=)(.+)$/s.exec(args[i]);
+        if (args[i] === '-m' || args[i] === '--message' || args[i] === '-am') { if (args[i + 1] === undefined) throw new GitError("error: switch `m' requires a value", 129); msgs.push(args[++i]); } else if (m) msgs.push(m[1]);
+        else if (args[i] === '--contains') { const n = args[i + 1] && !args[i + 1].startsWith('-') ? args[++i] : 'HEAD', c = repo.find(n); if (!c) throw new GitError(`error: malformed object name ${n}`, 129); filter = t => isAncestor(c, repo.tags[t]); } else rest.push(args[i]);
+      }
+      const flags = flagsOf(rest), pos = rest.filter(a => !flags.includes(a)), info = repo.shared.tagInfo;
+      only('tag', flags, ['-l', '--list', '-d', '--delete', '-a', '--annotate', '-n', '-f', '--force']);
+      if (flags.some(f => f === '-d' || f === '--delete')) return pos.map(t => { if (!has(repo.tags, t)) throw new GitError(`error: tag '${t}' not found.`, 1); const sha = (info[t] || repo.tags[t]).sha; delete repo.tags[t]; delete info[t]; return `Deleted tag '${t}' (was ${short(sha)})`; });
+      const list = flags.some(f => ['-l', '--list', '-n'].includes(f)) || filter;
+      if (!pos.length && !msgs.length && !flags.some(f => ['-a', '--annotate'].includes(f)) || list) {
+        const like = pos.map(p => new RegExp(`^${p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`));
+        return Object.keys(repo.tags).sort().filter(t => (!like.length || like.some(r => r.test(t))) && (!filter || filter(t))).map(t => (flags.includes('-n') ? `${t.padEnd(15)} ${info[t] ? info[t].msg.split('\n')[0] : repo.tags[t].subject}` : t));
+      }
+      if (!pos.length) return { out: root.Usage.GIT.tag.split('\n'), code: 129 };
+      const [name] = pos, force = flags.some(f => ['-f', '--force'].includes(f)), old = has(repo.tags, name) ? (info[name] || repo.tags[name]).sha : null;
       const c = repo.find(pos[1] || 'HEAD'); if (!c) throw new GitError(`fatal: Failed to resolve '${pos[1] || 'HEAD'}' as a valid ref.`);
-      repo.tags[pos[0]] = c; return [];
+      if (/^-|\.\.|[\s~^:?*[\\]|\/$|\.lock$/.test(name)) throw new GitError(`fatal: '${name}' is not a valid tag name.`);
+      if (old && !force) throw new GitError(`fatal: tag '${name}' already exists`);
+      if (msgs.length || flags.some(f => ['-a', '--annotate'].includes(f))) {
+        const msg = msgs.join('\n\n').trim();
+        if (!msgs.length) throw new GitError('【沙盒】這裡沒有文字編輯器可以寫說明。用 git tag -a <名字> -m "說明"。', 1);
+        info[name] = makeTag(name, c, mine(ctx), msg);
+      } else delete info[name];
+      repo.tags[name] = c; ctx.world.log.push({ tag: name, commit: c, path: repo.path });
+      const now = (info[name] || c).sha; return old && old !== now ? [`Updated tag '${name}' (was ${short(old)})`] : [];
     },
 
     merge(repo, args, ctx) {
       const o = {}, pos = [];
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
-        if (a === '--no-ff') o.noFf = true; else if (a === '--ff-only') o.ffOnly = true; else if (a === '-m') o.msg = args[++i];
+        if (a === '--no-ff') o.noFf = true; else if (a === '--squash') o.squash = true; else if (a === '--ff-only') o.ffOnly = true; else if (a === '-m') o.msg = args[++i];
         else if (a === '--abort' || a === '--continue') o.verb = a; else if (a === '--no-edit') continue;
         else if (a.startsWith('-')) throw unsupported(`git merge ${a}`); else pos.push(a);
       }
@@ -867,19 +905,25 @@
       if (sub === 'show') { const s = S[pickOne()].c; return (rest.includes('-p') ? patch : stat)(s.parents[0].files, s.files); }
       if (sub === 'drop') { const n = pickOne(), [s] = S.splice(n, 1); return [`Dropped refs/stash@{${n}} (${s.c.sha})`]; }
       if (sub === 'push' || sub === 'save') {
-        let note = null, u = false;
-        for (let i = 0; i < rest.length; i++) { if (rest[i] === '-m') note = rest[++i]; else if (['-u', '--include-untracked'].includes(rest[i])) u = true; else if (sub === 'save' && !rest[i].startsWith('-')) note = rest[i]; else throw unsupported(`git stash push ${rest[i]}`); }
+        let note = null, u = false; const only2 = [];
+        for (let i = 0; i < rest.length; i++) { if (rest[i] === '-m') note = rest[++i]; else if (['-u', '--include-untracked'].includes(rest[i])) u = true; else if (sub === 'save' && !rest[i].startsWith('-')) note = rest[i]; else if (rest[i] === '--') { only2.push(...rest.slice(i + 1)); break; } else if (rest[i].startsWith('-')) throw unsupported(`git stash push ${rest[i]}`); else only2.push(rest[i]); }
+        if (only2.length && u) throw unsupported('git stash push -u 搭配檔名');
+        const picked = only2.flatMap(p => { const hit = matches(Object.keys(repo.index), repoPath(repo, ctx.cwd, p)); if (!hit.length) throw new GitError(`error: pathspec ':(,prefix:0)${p}' did not match any file(s) known to git\nDid you forget to 'git add'?`, 1); return hit; });
         if (!repo.at) throw new GitError('You do not have the initial commit yet', 1);
         const U = Object.keys(repo.conflicts);
         if (U.length) throw new GitError([...U.map(f => `${f}: needs merge`), 'error: could not write index'].join('\n'), 1);
         const extra = u ? repo.untrackedFiles : [];
-        if (repo.clean && !extra.length) return ['No local changes to save'];
+        if (repo.clean && !extra.length || only2.length && ![...repo.staged, ...repo.unstaged].some(f => picked.includes(f))) return ['No local changes to save'];
         const on = `${repo.head.branch || '(no branch)'}: ${line1(repo.at)}`, who = { ...mine(ctx), ...me(ctx) }, w = repo.work;
         const ix = makeCommit({ files: { ...repo.index }, parents: [repo.at], ...who, msg: `index on ${on}` });
         const un = u ? [makeCommit({ files: Object.fromEntries(extra.map(f => [f, repo.files[f]])), ...who, msg: `untracked files on ${on}` })] : [];
-        const c = makeCommit({ files: Object.fromEntries(Object.keys({ ...repo.tree, ...repo.index }).sort().map(f => [f, isLink(repo.index[f]) ? repo.index[f] : f in repo.index ? w[f] : repo.files[f]]).filter(([, t]) => t !== undefined)), parents: [repo.at, ix, ...un], ...who, msg: note ? `On ${repo.head.branch || '(no branch)'}: ${note}` : `WIP on ${on}`, end: '' });      // 真 git 的 stash commit 結尾沒有換行
+        const c = makeCommit({ files: Object.fromEntries(Object.keys({ ...repo.tree, ...repo.index }).sort().map(f => [f, isLink(repo.index[f]) || only2.length && !picked.includes(f) ? repo.index[f] : f in repo.index ? w[f] : repo.files[f]]).filter(([, t]) => t !== undefined)), parents: [repo.at, ix, ...un], ...who, msg: note ? `On ${repo.head.branch || '(no branch)'}: ${note}` : `WIP on ${on}`, end: '' });      // 真 git 的 stash commit 結尾沒有換行
         S.unshift({ c }); repo.learn(c);
         extra.forEach(f => delete repo.files[f]);
+        if (only2.length) {
+          for (const f of picked) if (repo.tree[f] === undefined) { delete repo.index[f]; delete repo.files[f]; } else { repo.index[f] = repo.tree[f]; repo.files[f] = repo.tree[f]; }
+          ctx.world.log.push({ stash: c }); return [`Saved working directory and index state ${c.msg}`];
+        }
         hard(repo, repo.tree); if (repo.op?.type !== 'rebase') repo.op = null;
         repo.setTip(repo.at, 'reset: moving to HEAD');
         ctx.world.log.push({ stash: c });
@@ -917,6 +961,8 @@
     revert: sequencer('revert'),
 
     rebase(repo, args, ctx) {
+      let onto = null; const k = args.findIndex(a => /^--onto(=|$)/.test(a));
+      if (k >= 0) { onto = args[k].includes('=') ? args[k].slice(7) : args[k + 1]; if (!onto) throw new GitError("error: option `onto' requires a value", 129); args = args.filter((_, i) => i !== k && !(i === k + 1 && !args[k].includes('='))); }
       const flags = flagsOf(args), pos = args.filter(a => !flags.includes(a)), op = repo.op?.type === 'rebase' ? repo.op : null;
       only('rebase', flags, ['-i', '--interactive', '--continue', '--abort', '--skip']);
       const verb = flags.find(f => ['--continue', '--abort', '--skip'].includes(f));
@@ -930,52 +976,70 @@
         return [...finishStep(repo, ctx, true), ...runRebase(repo, ctx)];
       }
       const i = flags.some(f => ['-i', '--interactive'].includes(f));
-      if (pos.length > 1) throw unsupported('git rebase <上游> <branch>。先切到那個 branch 再 rebase');
+      if (pos.length > 2) throw new GitError(root.Usage.GIT.rebase, 129);
       const name = pos[0] || (repo.shared.upstream[repo.head.branch] && `origin/${repo.shared.upstream[repo.head.branch]}`);
       if (!name) throw new GitError('There is no tracking information for the current branch.\nPlease specify which branch you want to rebase against.\nSee git-rebase(1) for details.\n\n    git rebase \'<branch>\'', 1);
       if (op) throw unsupported('在 rebase 進行到一半時再開一次 rebase。先 --continue 或 --abort');
-      const onto = repo.find(name);
-      if (!onto) throw new GitError(`fatal: invalid upstream '${name}'`);
-      return startRebase(repo, name, onto, ctx, { interactive: i });
+      const base = repo.find(name), to = onto ? repo.find(onto) : base;
+      if (!base) { repo.tooOld(name); throw new GitError(`fatal: invalid upstream '${name}'`); }
+      if (!to) throw new GitError(`fatal: Does not point to a valid commit '${onto}'`);
+      if (pos[1]) {
+        if (!has(repo.branches, pos[1])) throw new GitError(`fatal: no such branch/commit '${pos[1]}'`);
+        if (!repo.clean) throw unsupported('有未提交的修改時用 git rebase <上游> <branch>');
+        if (repo.head.branch !== pos[1]) move(repo, [pos[1]], 'checkout', ctx);
+      }
+      return startRebase(repo, onto || name, to, ctx, { interactive: i, base });
     },
 
     remote(repo, args) {
       if (!args.length) return repo.hasRemote ? ['origin'] : [];
       if (args[0] === '-v') return repo.hasRemote ? [`origin\t${repo.url} (fetch)`, `origin\t${repo.url} (push)`] : [];
-      throw unsupported(`git remote ${args[0]}`);
+      if (args[0] === 'get-url' && args.length === 2) { if (args[1] !== 'origin' || !repo.hasRemote) throw new GitError(`error: No such remote '${args[1]}'`, 2); return [repo.url]; }
+      throw unsupported(`git remote ${args[0]}。這裡每個 repo 只有 origin 一個遠端`);
     },
-    fetch(repo, args, ctx) { if (args.some(a => !['origin', '--all'].includes(a))) throw unsupported(`git fetch ${args.join(' ')}`); return fetchAll(repo, ctx); },
+    fetch(repo, args, ctx) {
+      const flags = flagsOf(args), pos = args.filter(a => !flags.includes(a));
+      only('fetch', flags, ['--all', '-p', '--prune', '-t', '--tags']);
+      if (pos[0] && pos[0] !== 'origin') throw new GitError(`fatal: '${pos[0]}' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.`);
+      if (pos.length > 2) throw unsupported('一次抓多個 branch');
+      return fetchAll(repo, ctx, { prune: flags.some(f => ['-p', '--prune'].includes(f)) || ctx.world.config['fetch.prune'] === 'true', one: pos[1], tags: flags.some(f => ['-t', '--tags'].includes(f)) });
+    },
     push: pushTo,
     pull(repo, args, ctx) {
       const flags = flagsOf(args), pos = args.filter(a => !flags.includes(a));
       only('pull', flags, ['--rebase', '--no-rebase', '--ff-only', '--no-edit']);
-      if (pos.length && !(pos[0] === 'origin' && (!pos[1] || pos[1] === repo.head.branch))) throw unsupported(`git pull ${pos.join(' ')}`);
-      const reb = flags.includes('--rebase');
+      if (pos.length && !(pos[0] === 'origin' && pos.length < 3 && !/:/.test(pos[1] || ''))) throw unsupported(`git pull ${pos.join(' ')}`);
+      const of = pos[1] || repo.shared.upstream[repo.head.branch] || 'main';
+      const way = ctx.world.config; let reb = flags.includes('--rebase') || way['pull.rebase'] === 'true' && !flags.some(f => ['--no-rebase', '--ff-only'].includes(f));
+      const set = 'pull.rebase' in way, ffOnly = flags.includes('--ff-only') || way['pull.ff'] === 'only' && !flags.some(f => ['--rebase', '--no-rebase'].includes(f)) && !set;
       if (reb && repo.unstaged.some(f => f !== SUB)) throw new GitError('error: cannot pull with rebase: You have unstaged changes.\nerror: Please commit or stash them.', 128);
       if (reb && repo.staged.length) throw new GitError('error: cannot pull with rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them.', 128);
       if (Object.keys(repo.conflicts).length) throw new GitError("error: Pulling is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.");
-      const out = fetchAll(repo, ctx), up = repo.remote[repo.shared.upstream[repo.head.branch]];
+      if (pos[1] && repo.server && !has(repo.server.branches, pos[1])) throw new GitError(`fatal: couldn't find remote ref ${pos[1]}`, 1);
+      const out = fetchAll(repo, ctx, { one: pos[1] }), up = pos[1] ? repo.remote[pos[1]] : repo.remote[repo.shared.upstream[repo.head.branch]];
       if (!repo.head.branch) throw new GitError([...out, 'You are not currently on a branch.', 'Please specify which branch you want to merge with.', 'See git-pull(1) for details.', '', '    git pull <remote> <branch>', ''].join('\n'), 1);
       if (!up) throw new GitError([...out, 'There is no tracking information for the current branch.', 'Please specify which branch you want to merge with.', 'See git-pull(1) for details.', '', '    git pull <remote> <branch>', '', 'If you wish to set tracking information for this branch you can do so with:', '', `    git branch --set-upstream-to=origin/<branch> ${repo.head.branch}`, ''].join('\n'), 1);
       const split = !isAncestor(repo.at, up) && !isAncestor(up, repo.at), why = ['pull', ...args].join(' ');
       try {
-        if (split && !flags.some(f => ['--rebase', '--no-rebase', '--ff-only'].includes(f))) throw new GitError(['hint: You have divergent branches and need to specify how to reconcile them.', 'hint: You can do so by running one of the following commands sometime before', 'hint: your next pull:', 'hint: ', 'hint:   git config pull.rebase false  # merge', 'hint:   git config pull.rebase true   # rebase', 'hint:   git config pull.ff only       # fast-forward only', 'hint: ', 'hint: You can replace "git config" with "git config --global" to set a default', 'hint: preference for all repositories. You can also pass --rebase, --no-rebase,', 'hint: or --ff-only on the command line to override the configured default per', 'hint: invocation.', 'fatal: Need to specify how to reconcile divergent branches.'].join('\n'));
+        if (split && !set && !ffOnly && !flags.some(f => ['--rebase', '--no-rebase', '--ff-only'].includes(f))) throw new GitError(['hint: You have divergent branches and need to specify how to reconcile them.', 'hint: You can do so by running one of the following commands sometime before', 'hint: your next pull:', 'hint: ', 'hint:   git config pull.rebase false  # merge', 'hint:   git config pull.rebase true   # rebase', 'hint:   git config pull.ff only       # fast-forward only', 'hint: ', 'hint: You can replace "git config" with "git config --global" to set a default', 'hint: preference for all repositories. You can also pass --rebase, --no-rebase,', 'hint: or --ff-only on the command line to override the configured default per', 'hint: invocation.', 'fatal: Need to specify how to reconcile divergent branches.'].join('\n'));
         if (reb && split) return [...out, ...startRebase(repo, up.sha, up, ctx, { why })];
         if (reb && isAncestor(up, repo.at)) return [...out, repo.at === up ? 'Already up to date.' : `Current branch ${repo.head.branch} is up to date.`];
-        return [...out, ...mergeInto(repo, up, up.sha, ctx, { ffOnly: flags.includes('--ff-only'), pull: why })];
+        return [...out, ...mergeInto(repo, up, up.sha, ctx, { of, ffOnly, pull: why })];
       } catch (e) { if (e instanceof GitError) throw new GitError([...out, e.message].join('\n'), e.code); throw e; }
     },
 
     describe(repo, args) {
-      only('describe', flagsOf(args), ['--tags']);
-      const c = repo.rev(args.find(a => !a.startsWith('-')) || 'HEAD');
-      if (!args.includes('--tags')) throw new GitError(Object.keys(repo.tags).length ? `fatal: No annotated tags can describe '${c.sha}'.\nHowever, there were unannotated tags: try --tags.` : 'fatal: No names found, cannot describe anything.');
-      const d = repo.describe(c);
-      if (/~|heads/.test(d)) throw new GitError(`fatal: No tags can describe '${c.sha}'.\nTry --always, or create some tags.`);
-      return [d];
+      only('describe', flagsOf(args), ['--tags', '--always']);
+      const c = repo.rev(args.find(a => !a.startsWith('-')) || 'HEAD'), any = args.includes('--tags'), info = repo.shared.tagInfo;
+      const d = Object.keys(repo.tags).some(t => any || info[t]) ? repo.describe(c, t => any || info[t]) : null;
+      if (d && !/~|heads/.test(d)) return [d];
+      if (args.includes('--always')) return [short(c.sha)];
+      if (!Object.keys(repo.tags).length) throw new GitError('fatal: No names found, cannot describe anything.');
+      if (!any && !/~|heads/.test(repo.describe(c))) throw new GitError(`fatal: No annotated tags can describe '${c.sha}'.\nHowever, there were unannotated tags: try --tags.`);
+      throw new GitError(`fatal: No tags can describe '${c.sha}'.\nTry --always, or create some tags.`);
     },
     'rev-parse'(repo, args) {
-      only('rev-parse', flagsOf(args), ['--short', '--show-toplevel']);
+      only('rev-parse', flagsOf(args), ['--short', '--show-toplevel', '--abbrev-ref']);
       const s = args.includes('--short');
       if (args.includes('--show-toplevel')) return [repo.path];
       return args.filter(a => !a.startsWith('-')).map(a => {
@@ -984,7 +1048,8 @@
           const [r, p] = a.split(':'), v = repo.rev(r || 'HEAD').files[p];
           if (v === undefined) throw new GitError(`fatal: path '${p}' does not exist in '${r}'`);
           sha = entrySha(v);
-        } else sha = repo.rev(a).sha;
+        } else sha = (repo.shared.tagInfo[a] || repo.rev(a.replace(/\^\{(commit|)\}$/, ''))).sha;
+        if (args.includes('--abbrev-ref')) return a === 'HEAD' ? repo.head.branch || 'HEAD' : a;
         return s ? short(sha) : sha;
       });
     },
@@ -1005,11 +1070,74 @@
       });
     },
     config(repo, args, ctx) {
-      const pos = args.filter(a => !['--global', '--local'].includes(a)), u = ctx.world.user, k = { 'user.name': 'name', 'user.email': 'email' }[pos[0]];
-      if (!k) throw unsupported('user.name 和 user.email 以外的 git config');
-      if (pos[1] === undefined) return [u[k]];
-      if (/[<>\n]/.test(pos[1])) throw new GitError('【沙盒】名字和信箱不能有 < 或 >。', 1);
-      u[k] = pos[1]; return [];
+      const w = ctx.world, flags = flagsOf(args), pos = args.filter(a => !flags.includes(a)), u = w.user, key = (pos[0] || '').replace(/^[^.]+|[^.]+$/g, x => x.toLowerCase());
+      only('config', flags, ['--global', '--local', '--get', '--list', '-l', '--unset']);
+      const all = { 'user.name': u.name, 'user.email': u.email, ...w.config };
+      if (flags.some(f => ['-l', '--list'].includes(f))) return [...Object.entries(all).map(([k, v]) => `${k}=${v}`), ...(repo.hasRemote ? [`remote.origin.url=${repo.url}`, 'remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*'] : []), ...Object.entries(repo.shared.upstream).flatMap(([b, up]) => [`branch.${b}.remote=origin`, `branch.${b}.merge=refs/heads/${up}`])];
+      if (!pos.length) return { out: root.Usage.GIT.config.split('\n'), code: 129 };
+      if (!key.includes('.')) throw new GitError(`error: key does not contain a section: ${pos[0]}`, flags.includes('--unset') || pos.length > 1 ? 2 : 1);
+      const auto = key === 'remote.origin.url' ? repo.url : null;
+      if (flags.includes('--unset')) { if (!(key in w.config)) { if (key in all) throw new GitError('【沙盒】名字和信箱不能拿掉，只能改。', 1); return { out: [], code: 5 }; } delete w.config[key]; return []; }
+      if (pos[1] === undefined || flags.includes('--get')) return key in all || auto ? [all[key] ?? auto] : { out: [], code: 1 };
+      if (key === 'user.name' || key === 'user.email') { if (/[<>\n]/.test(pos[1])) throw new GitError('【沙盒】名字和信箱不能有 < 或 >。', 1); u[key.slice(5)] = pos[1]; return []; }
+      if (!/^alias\./.test(key) && !['pull.rebase', 'pull.ff', 'push.autosetupremote', 'fetch.prune'].includes(key)) throw unsupported(`git config ${pos[0]}。可以設 user.*、alias.*、pull.rebase、pull.ff、push.autoSetupRemote、fetch.prune`);
+      w.config[key] = pos[1]; return [];
+    },
+
+    mv(repo, args, ctx) {
+      const flags = flagsOf(args), pos = args.filter(a => !flags.includes(a)), on = (...k) => flags.some(f => k.includes(f));
+      only('mv', flags, ['-v', '--verbose', '-n', '--dry-run', '-f', '--force', '-k']);
+      if (pos.length < 2) return { out: root.Usage.GIT.mv.split('\n'), code: 129 };
+      const pool = [...new Set([...Object.keys(repo.files), ...Object.keys(repo.index)])], to = repoPath(repo, ctx.cwd, pos.at(-1)), isDir = d => d === '' || pool.some(f => f.startsWith(d + '/')), out = [], plans = [];
+      if (pos.length > 2 && !isDir(to)) throw new GitError(`fatal: destination '${pos.at(-1)}' is not a directory`);
+      if (pos.at(-1).endsWith('/') && !isDir(to) && !isDir(repoPath(repo, ctx.cwd, pos[0]))) throw new GitError(`fatal: destination directory does not exist, source=${repoPath(repo, ctx.cwd, pos[0])}, destination=${to}/`);
+      for (const p of pos.slice(0, -1)) {
+        const from = repoPath(repo, ctx.cwd, p), dst = isDir(to) ? `${to ? `${to}/` : ''}${from.split('/').pop()}` : to, bad = (why) => { if (!on('-k')) throw new GitError(`fatal: ${why}, source=${from}, destination=${dst}`); };
+        if (isDir(from) && from) {
+          const list = Object.keys(repo.index).filter(f => f.startsWith(from + '/'));
+          if (dst === from || dst.startsWith(from + '/')) { bad('can not move directory into itself'); continue; }
+          if (!list.length) { bad('source directory is empty'); continue; }
+          plans.push({ from, dst, list: pool.filter(f => f.startsWith(from + '/')).map(f => [f, dst + f.slice(from.length)]) });
+        } else if (repo.files[from] === undefined) bad('bad source');
+        else if (from === dst) bad('can not move directory into itself');
+        else if (repo.index[from] === undefined) bad(repo.conflicts[from] ? 'conflicted' : 'not under version control');
+        else if (repo.files[dst] !== undefined && !on('-f', '--force')) bad('destination exists');
+        else plans.push({ from, dst, list: [[from, dst]] });
+      }
+      for (const { from, dst, list } of plans) {
+        if (on('-n', '--dry-run')) out.push(`Checking rename of '${from}' to '${dst}'`);
+      }
+      for (const { from, dst, list } of plans) {
+        if (on('-v', '--verbose') && repo.files[dst] !== undefined) out.push(`warning: overwriting '${dst}'`);
+        if (on('-v', '--verbose', '-n', '--dry-run')) out.push(`Renaming ${from} to ${dst}`);
+        if (on('-n', '--dry-run')) continue;
+        const up = dst.includes('/') ? dst.slice(0, dst.lastIndexOf('/')) : '';
+        if (up && !isDir(up)) out.push(`【沙盒】真的 git 要先 mkdir ${up}，這裡自動建立。`);
+        for (const [a, b] of list) { repo.files[b] = repo.files[a]; if (b in repo.files && repo.files[b] === undefined) delete repo.files[b]; delete repo.files[a]; if (a in repo.index) { repo.index[b] = repo.index[a]; delete repo.index[a]; } }
+      }
+      return out;
+    },
+
+    clean(repo, args, ctx) {
+      const letters = args.filter(a => /^-[a-zA-Z]+$/.test(a)).join('').replace(/-/g, ''), long = args.filter(a => a.startsWith('--') && a !== '--'), pos = args.filter(a => !a.startsWith('-'));
+      only('clean', long, ['--force', '--dry-run', '--quiet']); const bad = /[^fdnxXq]/.exec(letters); if (bad) throw unsupported(`git clean -${bad[0]}`);
+      const on = (k, l) => letters.includes(k) || long.includes(l), dry = on('n', '--dry-run');
+      if (on('x') && on('X')) throw new GitError('fatal: -x and -X cannot be used together');
+      if (!dry && !on('f', '--force')) throw new GitError('fatal: clean.requireForce defaults to true and neither -i, -n, nor -f given; refusing to clean');
+      const rules = repo.rules, paths = pos.map(p => repoPath(repo, ctx.cwd, p)), base = ctx.cwd.slice(repo.path.length + 1), tracked = Object.keys(repo.index);
+      const hit = f => (on('X') ? !!ignored(rules, f) : on('x') || !ignored(rules, f));
+      const loose = Object.keys(repo.files).filter(f => !(f in repo.index) && !repo.conflicts[f] && inPath(f, paths.length ? paths : base ? [base] : [])).sort(), gone = [], names = new Set();
+      for (const f of loose) {
+        if (!hit(f)) continue;
+        const parts = f.split('/'); let whole = null;
+        for (let i = 1; i < parts.length && !whole; i++) { const d = `${parts.slice(0, i).join('/')}/`; if (!tracked.some(t => t.startsWith(d)) && !(base + '/').startsWith(d)) whole = d; }
+        const asked = whole && paths.some(p => p && f === p);
+        if (whole && !on('d') && !asked && !paths.some(p => p && (p + '/').startsWith(whole))) continue;
+        gone.push(f); names.add(whole && !asked && Object.keys(repo.files).filter(x => x.startsWith(whole)).every(hit) ? whole : f);
+      }
+      if (!dry) gone.forEach(f => delete repo.files[f]);
+      const up = base ? '../'.repeat(base.split('/').length) : '';
+      return on('q', '--quiet') && !dry ? [] : [...names].map(n => `${dry ? 'Would remove' : 'Removing'} ${base && n.startsWith(base + '/') ? n.slice(base.length + 1) : up + n}`);
     },
 
     submodule(repo, args, ctx) {
@@ -1051,7 +1179,7 @@
       if (sub === 'start') {
         const names = rest.filter(r => r !== '--'), revs = names.map(r => repo.rev(r)), from = b ? b.from : repo.head;
         if (b) { goTo(repo, from.branch ? repo.branches[from.branch] : from.commit); repo.head = from; }
-        const nb = repo.bisect = { from, bad: null, good: [], log: [], found: null };
+        const nb = repo.bisect = { from, bad: null, good: [], skip: [], log: [], found: null };
         // 逐一登記起訖，最後才選中點；log 的寫法跟著真 git
         revs.forEach((c, i) => { if (i) nb.good.push(c); else nb.bad = c; nb.log.push(`# ${i ? 'good' : 'bad'}: [${c.sha}] ${c.subject}`); });
         nb.log.push(`git bisect start${names.map(n => ` '${n}'`).join('')}`);
@@ -1070,6 +1198,11 @@
         return out;
       }
       if (sub === 'log') { if (!b) throw new GitError('error: We are not bisecting.', 1); return b.log.slice(); }
+      if (sub === 'skip') {
+        if (!b) throw new GitError('You need to start by "git bisect start"\n', 1);
+        for (const c of rest.length ? rest.map(r => repo.rev(r)) : [repo.at]) { b.skip.push(c); b.log.push(`# skip: [${c.sha}] ${c.subject}`, `git bisect skip ${c.sha}`); }
+        return bisectNext(repo);
+      }
       if (sub === 'good' || sub === 'bad') {
         if (!b) throw new GitError('You need to start by "git bisect start"\n', 1);
         const list = rest.length ? rest.map(r => repo.rev(r)) : [repo.at];
@@ -1086,7 +1219,9 @@
           const r = ctx.exec(rest);
           out.push(...r.out);
           if (r.code >= 126) throw new GitError([...out, `error: bisect run failed: exit code ${r.code} from ${rest.map(x => ` '${x}'`).join('')} is < 0 or >= 128`].join('\n'), 1);
-          out.push(...commands.bisect(repo, [r.code ? 'bad' : 'good'], ctx));
+          const next = commands.bisect(repo, [r.code === 125 ? 'skip' : r.code ? 'bad' : 'good'], ctx);
+          if (next.code) throw new GitError([...out, ...next.out, 'error: bisect run cannot continue any more'].join('\n'), next.code);
+          out.push(...next);
         }
         return [...out, 'bisect found first bad commit'];
       }
@@ -1167,12 +1302,26 @@
     }
     b.found = null;
     // 真 git 在剩 3 個時會挑第 2 個，其餘取中點
-    const n = left.length, w = n === 3 ? 2 : Math.floor(n / 2), pick = left[w - 1];
+    const n = left.length; let w = n === 3 ? 2 : Math.floor(n / 2), pick = left[w - 1];
+    if (b.skip.length) {
+      // 跳過的 commit 讓開之後，照真 git 的算法挑一個離得夠遠的
+      const near = i => Math.min(i + 1, n - i - 1), all = left.map((c, i) => ({ c, i })).sort((x, y) => near(y.i) - near(x.i) || (x.c.sha < y.c.sha ? -1 : 1));
+      w = all[0].i + 1; pick = all[0].c;
+      if (b.skip.includes(pick)) {
+        const free = all.filter(x => !b.skip.includes(x.c)).map(x => x.c), tried = all.filter(x => b.skip.includes(x.c)).map(x => x.c), root_ = v => { let x = v, d; if (!v) return 0; do { const y = Math.fround((x + v / x) / 2); d = Math.abs(y - x); x = y; } while (d >= .5); return Math.trunc(x); };
+        const prn = Math.floor(((Math.imul(free.length, 1103515245) + 12345) >>> 0) / 65536) % 32768, at = Math.trunc(Math.trunc(Math.trunc(free.length * prn / 32768) * root_(prn)) / root_(32768));
+        pick = free[at] !== b.bad ? free[at] : free[at - 1] || free[0];
+        if (pick === b.bad) {
+          b.log.push('# only skipped commits left to test', ...left.slice().reverse().map(c => `# possible first bad commit: [${c.sha}] ${c.subject}`));
+          return { out: ["There are only 'skip'ped commits left to test.", 'The first bad commit could be any of:', ...tried.map(c => c.sha), b.bad.sha, 'We cannot bisect more!'], code: 2 };
+        }
+      }
+    }
     const lg = Math.floor(Math.log2(n)), e = 1 << lg, steps = n < 3 ? 0 : e < 3 * (n - e) ? lg : lg - 1, was = headName(repo);
     goTo(repo, pick);
     repo.moveHead({ commit: pick, label: short(pick.sha), from: pick }, `checkout: moving from ${was} to ${pick.sha}`);
     return [`Bisecting: ${plural(n - w - 1, 'revision')} left to test after this (roughly ${plural(steps, 'step')})`, `[${pick.sha}] ${pick.subject}`];
   }
 
-  Object.assign(root.Git, { commands, hard, statusLines });
+  Object.assign(root.Git, { commands, hard, statusLines, splitPaths, repoPath, matches, header, parentFiles, flagsOf, only, eq, has });
 })(typeof window === 'undefined' ? globalThis : window);
