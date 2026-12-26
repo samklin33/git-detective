@@ -3,7 +3,7 @@ const { enter, all, none, test, assert, Story, World, HOME, LEVELS, CHAPTERS } =
 
 test('關卡齊全，順序由淺入深，欄位完整', () => {
   assert.deepEqual(LEVELS.map(l => l.id), CHAPTERS.flatMap(c => c.levels));
-  assert.equal(LEVELS.length, 15);
+  assert.equal(LEVELS.length, 26);
   for (const l of LEVELS) {
     assert.equal(l.hints.length, 3, l.id);
     for (const k of ['name', 'learn', 'task', 'wrap', 'start']) assert.ok(l[k], `${l.id} 缺 ${k}`);

@@ -216,7 +216,7 @@
       else {
         const left = LEVELS.filter(x => !state.play[x.id]?.solved);
         if (left.length) row.append(el('button', { type: 'button', textContent: `還沒結案：${left[0].name}`, onclick: () => { open(left[0].id); scrollTo(0, 0); } }));
-        else c.append(el('p', { textContent: '十五關全部結案。過一週回到「四十個嫌疑人」，換一個兇手再抓一次。' }));
+        else c.append(el('p', { textContent: '二十六關全部結案。過一週回到「四十個嫌疑人」，換一個兇手再抓一次。' }));
       }
       c.append(row);
       root.append(c); return;
