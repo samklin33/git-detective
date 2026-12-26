@@ -1,0 +1,7 @@
+{
+  "name": "git-detective",
+  "version": "0.1.0",
+  "private": true,
+  "description": "在瀏覽器裡玩的 git 偵探遊戲",
+  "scripts": { "test": "node --test test/*.test.js" }
+}
