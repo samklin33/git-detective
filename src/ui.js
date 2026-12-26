@@ -31,7 +31,8 @@
   function print(text, cls = '') {
     const d = el('div', { className: cls });
     let last = 0;
-    if (cls !== 'say') for (const m of text.matchAll(/\b[0-9a-f]{7,40}\b/g)) {
+    if (cls !== 'say') for (const m of text.matchAll(/https:\/\/git-scm\.com\/docs\/[a-z-]+|\b[0-9a-f]{7,40}\b/g)) {
+      if (m[0].startsWith('https')) { d.append(text.slice(last, m.index), el('a', { href: m[0], target: '_blank', rel: 'noopener', textContent: m[0] })); last = m.index + m[0].length; continue; }
       if (!/\d/.test(m[0]) && m[0].length < 40) continue;
       d.append(text.slice(last, m.index), shaLink(m[0]));
       last = m.index + m[0].length;
@@ -51,7 +52,8 @@
   // 一步做完之後的旁白與判定
   function after(line, r, before) {
     const l = lv();
-    if (l.tell) { const t = l.tell(line, r, w, world); if (t && !seen[t[0]]) { seen[t[0]] = true; say(t[1]); } } else { const t = narrate(line, r, before); if (t) say(t); }
+    if (/^\s*git\s+(\S+\s+)?(--help|-h|help\b.*)\s*$/.test(line)) { /* 只是查用法，不當成做了那件事 */ }
+    else if (l.tell) { const t = l.tell(line, r, w, world); if (t && !seen[t[0]]) { seen[t[0]] = true; say(t[1]); } } else { const t = narrate(line, r, before); if (t) say(t); }
     const bad = l.trouble?.(world, w) || '';
     if (bad && bad !== seen.trouble) say(bad);
     seen.trouble = bad;

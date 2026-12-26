@@ -33,6 +33,7 @@ main { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas
 #screen .add { color: var(--cyan) } #screen .del { color: #ff9a88 } #screen .hunk { color: #d8b0f0 }
 #screen .say { font-family: "Noto Sans TC", sans-serif; background: var(--pink); color: var(--dark); padding: 6px 12px; border-radius: 6px; margin: 8px 0; width: fit-content; max-width: 100% }
 #screen .sha { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px } #screen .sha:focus-visible { outline: 2px solid var(--cyan) }
+#screen a { color: var(--cyan); text-underline-offset: 3px }
 #screen .note { color: #cfa9a5 }
 #editor { display: none; flex-direction: column; gap: 10px; padding: 14px max(16px, 2vw) } #editor label { font-weight: 700; color: var(--cyan); overflow-wrap: anywhere }
 #etext { width: 100%; height: clamp(240px, 44vh, 460px); resize: vertical; padding: 12px; border: 0; border-radius: 6px; background: #fff; color: #1d1216; color-scheme: light; font: 16px/1.6 var(--mono) }

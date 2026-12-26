@@ -967,6 +967,7 @@
     },
 
     describe(repo, args) {
+      only('describe', flagsOf(args), ['--tags']);
       const c = repo.rev(args.find(a => !a.startsWith('-')) || 'HEAD');
       if (!args.includes('--tags')) throw new GitError(Object.keys(repo.tags).length ? `fatal: No annotated tags can describe '${c.sha}'.\nHowever, there were unannotated tags: try --tags.` : 'fatal: No names found, cannot describe anything.');
       const d = repo.describe(c);
@@ -974,6 +975,7 @@
       return [d];
     },
     'rev-parse'(repo, args) {
+      only('rev-parse', flagsOf(args), ['--short', '--show-toplevel']);
       const s = args.includes('--short');
       if (args.includes('--show-toplevel')) return [repo.path];
       return args.filter(a => !a.startsWith('-')).map(a => {
@@ -986,7 +988,7 @@
         return s ? short(sha) : sha;
       });
     },
-    'ls-files': (repo) => Object.keys(repo.index).sort(),
+    'ls-files': (repo, args) => { if (args.length) throw unsupported(`git ls-files ${args.join(' ')}`); return Object.keys(repo.index).sort(); },
     'ls-tree'(repo, args, ctx) {
       const flags = flagsOf(args), rest = args.filter(a => !flags.includes(a));
       only('ls-tree', flags, ['-r']);
@@ -1016,6 +1018,7 @@
       const url = /url = (.*)/.exec(repo.files['.gitmodules'] || repo.index['.gitmodules'])[1];
       const register = () => { if (repo.shared.inited) return []; repo.shared.inited = true; return [`Submodule '${SUB}' (${url}) registered for path '${SUB}'`]; };
       if (sub === 'status') {
+        only('submodule', flags, []);
         if (!repo.sub) return [`-${repo.pin} ${SUB}`];
         const c = repo.sub.at;
         return [`${repo.subMoved ? '+' : ' '}${c.sha} ${SUB} (${repo.sub.describe(c)})`];

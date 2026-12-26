@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
-for (const f of ['git', 'graph', 'commands', 'story', 'shell', 'levels']) require(`../src/${f}.js`);
+for (const f of ['git', 'graph', 'commands', 'story', 'help', 'shell', 'levels']) require(`../src/${f}.js`);
 const { Story, Shell } = globalThis;
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'git-detective-'));

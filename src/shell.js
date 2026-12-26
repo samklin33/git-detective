@@ -2,6 +2,7 @@
 (function (root) {
   'use strict';
   const { Repo, GitError, commands, unsupported, isLink, hard } = root.Git;
+  const { USAGE, USE, manual } = root.GitHelp;
   const HOME = '/home/you';
 
   function tokenize(line) {
@@ -183,7 +184,7 @@
       let pool;
       const prev = before.split(/\s+/);
       if (!before) pool = Object.keys(SHELL);
-      else if (before === 'git') pool = [...Object.keys(commands), 'clone', 'init'];
+      else if (before === 'git' || before === 'git help') pool = [...Object.keys(commands), 'clone', 'init', ...(before === 'git' ? ['help', '--help'] : [])];
       else if (before === 'git bisect') pool = ['start', 'good', 'bad', 'reset', 'log', 'run'];
       else if (before === 'git submodule') pool = ['status', 'init', 'update'];
       else if (before === 'git stash') pool = ['push', 'pop', 'list', 'show', 'apply', 'drop'];
@@ -196,7 +197,7 @@
         if (prev[0] === 'git' && repo) pool.push('HEAD', ...Object.keys(repo.branches), ...Object.keys(repo.tags), ...Object.keys(repo.remote).map(b => `origin/${b}`));
         const opts = { submodule: ['--init'], log: ['--oneline', '--stat', '--reverse', '--graph', '--all'], commit: ['--amend', '--no-edit', '--message'], restore: ['--staged', '--source'], reset: ['--soft', '--mixed', '--hard'], diff: ['--staged', '--stat'],
           pull: ['--rebase', '--no-rebase', '--ff-only'], rebase: ['--interactive', '--continue', '--abort', '--skip'], merge: ['--abort', '--continue', '--no-ff'], push: ['--set-upstream', '--force-with-lease'], rm: ['--cached'], 'cherry-pick': ['--continue', '--abort'], revert: ['--continue', '--abort', '--no-edit'] };
-        if (prev[0] === 'git' && word.startsWith('-') && opts[prev[1]]) pool = opts[prev[1]];
+        if (prev[0] === 'git' && word.startsWith('-')) pool = [...(opts[prev[1]] || []), ...(prev.length === 2 ? ['--help'] : [])];
       }
       const hit = pool.filter(p => p.startsWith(word));
       if (!hit.length) return { text, list: [] };
@@ -297,11 +298,25 @@
 
   const NOT_YET = ['blame', 'mv', 'clean', 'subtree', 'am', 'apply', 'archive', 'notes', 'grep', 'shortlog', 'sparse-checkout', 'gc', 'fsck', 'cat-file', 'range-diff', 'filter-branch', 'maintenance'];
 
+  // git <指令> --help：真 git 會打開整本手冊，這裡印官方的用法摘要，再附上手冊連結
+  function manualPage(name) {
+    if (name === 'git') name = '';
+    if (!Object.hasOwn(USAGE, name)) {
+      if (NOT_YET.includes(name)) return [`【沙盒】這裡還不能用 git ${name}。官方手冊：${manual(name)}`];
+      throw new GitError(`No manual entry for git${name ? `-${name}` : ''}`, 16);
+    }
+    const tail = !name ? ['【沙盒】看單一指令：git <指令> --help。沙盒能用的全部指令：help'] : [`【沙盒】這裡能用：${USE[name].length ? USE[name].join('　') : `git ${name}（不加選項）`}`];
+    return [...USAGE[name].split('\n'), '', ...tail, `官方手冊：${manual(name)}`];
+  }
+
   function git(w, args) {
     let cwd = w.cwd;
     if (args[0] === '-C') { cwd = w.resolve(args[1]); args = args.slice(2); if (!w.stat(cwd)?.dir) throw new GitError(`fatal: cannot change to '${args[1]}': No such file or directory`); }
     const [sub, ...rest] = args;
-    if (!sub || sub === 'help' || sub === '--help') return HELP;
+    if (!sub) return { out: USAGE[''].split('\n'), code: 1 };
+    if (['help', '--help', '-h'].includes(sub)) return manualPage(rest.find(a => !a.startsWith('-')) || '');
+    if (rest[0] === '--help') return manualPage(sub);
+    if (rest.length === 1 && rest[0] === '-h' && Object.hasOwn(USAGE, sub)) return { out: USAGE[sub].split('\n'), code: sub === 'submodule' ? 0 : 129 };
     if (sub === '--version') return ['git version 2.43.0 (sandbox)'];
     if (sub === 'clone') {
       const flags = rest.filter(a => a.startsWith('-')), pos = rest.filter(a => !a.startsWith('-'));
@@ -340,6 +355,7 @@
     '查案　　　git log -S　worktree　bisect',
     '進階　　　git reset　reflog　cherry-pick　rebase　submodule',
     '執行　　　python3 <檔案>',
+    '查用法　　git <指令> --help　官方說明，以及這裡支援哪些寫法',
     '操作　　　Tab 補完，↑ ↓ 叫出舊指令，點輸出裡的編號可以貼到輸入列',
   ];
 

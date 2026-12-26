@@ -41,6 +41,7 @@
 - 沒有文字編輯器可以寫 commit 訊息，要用 `git commit -m`。改檔案用 `edit <檔案>`。
 - 時間不是真的。每個指令固定走一分鐘，所以重播同一串指令會得到同樣的 commit 編號。
 - `rebase -i` 只支援 pick、squash、fixup、drop 和調整順序，清單的說明改寫成中文。
+- `git <指令> --help` 印的是官方用法摘要（真 git 的 `-h`）、沙盒支援的寫法和手冊連結，不是整本手冊。
 - `python3` 只跑得動 `check.py` 和 `report.py`。
 
 ## 測試
@@ -58,6 +59,7 @@ npm test
 | `src/git.js` | git 的底層：物件、diff、三方合併、repo 狀態 |
 | `src/graph.js` | `git log --graph` 的畫線 |
 | `src/commands.js` | 各個 git 指令 |
+| `src/help.js` | `git <指令> --help` 的官方用法原文（取自 git 2.43，GPL-2.0），以及沙盒支援的寫法 |
 | `src/shell.js` | 路徑、檔案、管線，以及跑 `check.py` 的迷你 Python |
 | `src/story.js` | 三個虛構 repo 的歷史 |
 | `src/levels.js` | 十五關的文字、提示、判定 |
