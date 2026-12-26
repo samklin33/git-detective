@@ -1,49 +1,81 @@
 // 迷你 shell：路徑、檔案、管線，並把 git 指令轉給 git.js。
 (function (root) {
   'use strict';
-  const { Repo, GitError, commands, unsupported, isLink } = root.Git;
+  const { Repo, GitError, commands, unsupported, isLink, hard } = root.Git;
   const HOME = '/home/you';
 
   function tokenize(line) {
-    const out = []; let cur = null, quote = null;
+    const out = []; let cur = null, quote = null, glob = false;
+    const end = () => { if (cur !== null) out.push({ t: cur, glob }); cur = null; glob = false; };
     for (let i = 0; i < line.length; i++) {
       const ch = line[i];
-      if (quote) { if (ch === quote) quote = null; else cur += ch; continue; }
-      if (ch === '"' || ch === "'") { quote = ch; cur = cur ?? ''; continue; }
-      if (/\s/.test(ch)) { if (cur !== null) { out.push({ t: cur }); cur = null; } continue; }
-      if (ch === '|' || ch === ';' || (ch === '&' && line[i + 1] === '&')) {
-        if (cur !== null) { out.push({ t: cur }); cur = null; }
-        const op = ch === '&' ? '&&' : line.startsWith('||', i) ? '||' : ch;
-        i += op.length - 1; out.push({ op }); continue;
+      if (quote) {
+        if (ch === '\\' && quote === '"' && /["\\$`]/.test(line[i + 1] || '')) cur += line[++i];
+        else if (ch === quote) quote = null; else cur += ch;
+        continue;
       }
-      if (ch === '>' || ch === '<') { out.push({ op: ch }); continue; }
+      if (ch === '\\' && i + 1 < line.length) { cur = (cur ?? '') + line[++i]; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; cur = cur ?? ''; continue; }
+      if (/\s/.test(ch)) { end(); continue; }
+      const op = ['&&', '||', '>>', '|', ';', '>', '<'].find(o => line.startsWith(o, i));
+      if (op) { end(); i += op.length - 1; out.push({ op }); continue; }
+      if (ch === '*' || ch === '?') glob = true;
       cur = (cur ?? '') + ch;
     }
     if (quote) throw new GitError('bash: 引號沒有關起來', 2);
-    if (cur !== null) out.push({ t: cur });
+    end();
     return out;
   }
 
+  const TICK = 60;
   class World {
-    constructor(remotes) { this.remotes = remotes; this.cwd = HOME; this.repos = new Map(); this.code = 0; this.noise = null; this.history = [];
+    // 時鐘固定從最後一個 commit 之後開始，每個指令走一分鐘，所以重播同一串指令會得到同樣的 commit 編號
+    constructor(remotes, { clock } = {}) {
+      this.remotes = remotes; this.cwd = HOME; this.repos = new Map(); this.code = 0; this.noise = null; this.history = [];
+      this.user = { name: 'You', email: 'you@whitenoise.example' };
+      this.clock = clock || Math.max(0, ...Object.values(remotes).flatMap(r => Object.values(r.branches)).map(c => c.ctime)) + 3600;
       this.log = [];           // 關卡判定用：做過哪些事
+      this.pending = null;     // 等使用者在編輯器裡回答的東西（rebase -i 的清單）
     }
 
     clone(url, path, parentRepo = null) {
-      const origin = this.remotes[url] || this.remotes[`${url}.git`];
-      if (!origin) throw new GitError(`fatal: repository '${url}' not found`);
-      const r = new Repo(origin, url, { path, parentRepo });
+      const server = this.remotes[url] || this.remotes[`${url}.git`];
+      if (!server) throw new GitError(`fatal: repository '${url}' not found`);
+      const r = new Repo({ path, url, server, parentRepo }), main = server.branches.main;
+      Object.assign(r.remote, server.branches); r.learn(...Object.values(server.branches));
+      for (const [t, c] of Object.entries(server.tags)) if (r.shared.objects.has(c.sha)) r.tags[t] = c;
+      r.branches.main = main; r.shared.upstream.main = 'main';
+      hard(r, main.files);
+      r.reflog.push({ c: main, msg: `clone: from ${url}` });
       this.repos.set(path, r);
       return r;
     }
+    init(path) { const r = new Repo({ path }); this.repos.set(path, r); return r; }
     link(repo, path) {
-      const r = new Repo(repo.origin, repo.url, { path, linkedTo: repo });
+      const r = new Repo({ path, linkedTo: repo });
       this.repos.set(path, r);
       return r;
+    }
+    // 存檔。shown 是使用者打的路徑，只用在錯誤訊息
+    write(path, text, shown = path) {
+      const repo = this.repoAt(path), st = this.stat(path), rel = repo && path.slice(repo.path.length + 1);
+      if (!repo || !rel) throw new GitError('【沙盒】只能在 repo 的資料夾裡建立或修改檔案。', 1);
+      if (rel === '.git' || rel.startsWith('.git/')) throw new GitError('【沙盒】.git 裡面的東西請交給 git 指令處理。', 1);
+      if (st?.dir) throw new GitError(`bash: ${shown}: Is a directory`, 1);
+      const up = rel.split('/').slice(0, -1).map((_, i, l) => l.slice(0, i + 1).join('/')).find(d => typeof repo.files[d] === 'string');
+      if (up) throw new GitError(`bash: ${shown}: Not a directory`, 1);
+      repo.files[rel] = text && !text.endsWith('\n') ? text + '\n' : text;      // 和一般編輯器一樣，結尾補上換行
+    }
+    // 關卡開場用：不顯示在畫面上的準備動作
+    script(steps) {
+      const was = this.cwd;
+      for (const s of steps) {
+        const r = typeof s === 'string' ? this.run(s) : (this.write(this.resolve(s.file), typeof s.text === 'function' ? s.text(this.stat(this.resolve(s.file))?.file) : s.text), { code: 0 });
+        if (r.code && !s.fails) throw new Error(`劇本錯誤：${s}\n${r.out.join('\n')}`);
+      }
+      this.cwd = was; this.history = []; this.log = []; this.code = 0;
     }
     isTop(path) { return path.startsWith(HOME + '/') && path.lastIndexOf('/') === HOME.length; }
-    // 關卡開場用：放一份還沒提交的修改
-    edit(repoPath, file, change) { const r = this.repos.get(repoPath); r.dirty[file] = change(r.at.files[file]); }
     resolve(p = '~', from = this.cwd) {
       if (p === '~' || p.startsWith('~/')) p = HOME + p.slice(1);
       const parts = p.startsWith('/') ? [] : from.split('/').filter(Boolean);
@@ -76,43 +108,74 @@
       return { dir: [...names].sort((a, b) => (a.replace(/^\./, '') < b.replace(/^\./, '') ? -1 : 1)) };
     }
 
+    expand(tok) {
+      if (!tok.glob) return [tok.t];
+      const cut = tok.t.lastIndexOf('/') + 1, dir = tok.t.slice(0, cut), pat = tok.t.slice(cut), st = this.stat(this.resolve(dir || '.'));
+      const re = new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`);
+      const hit = (st?.dir || []).map(n => n.replace(/\/$/, '')).filter(n => re.test(n) && (pat.startsWith('.') || !n.startsWith('.')));
+      return hit.length ? hit.map(n => dir + n) : [tok.t];
+    }
+
     run(line) {
-      this.history.push(line);
-      let out = [], stdin = null, skip = false;
+      this.history.push(line); this.pending = null; this.clock += TICK;
+      let out = [], stdin = null, skip = false, ask = null, open = null;
+      const fail = (msg, code) => { this.code = code; return { out: msg.split('\n'), code }; };
       let toks;
-      try { toks = tokenize(line); } catch (e) { this.code = e.code; return { out: e.message.split('\n'), code: e.code }; }
-      const redir = toks.find(t => t.op === '>' || t.op === '<');
-      if (redir) { this.code = 1; return { out: ['【沙盒】這裡不能寫檔案，所以不支援 > 和 <。'], code: 1 }; }
-      let cur = [];
+      try { toks = tokenize(line); } catch (e) { return fail(e.message, e.code); }
+      if (toks.some(t => t.op === '<')) return fail('【沙盒】這裡不支援 <。', 1);
+      let cur = [], file = null;
       const flush = op => {
-        if (!cur.length) { if (op) { out.push(`bash: syntax error near unexpected token \`${op}'`); this.code = 2; skip = true; } return; }
-        const args = cur; cur = [];
+        if (!cur.length) { if (op || file) { out.push(`bash: syntax error near unexpected token \`${op || 'newline'}'`); this.code = 2; skip = true; } return; }
+        const args = cur, to = file; cur = []; file = null;
         if (!skip) {
-          const r = this.exec(args, stdin, op === '|');
+          const r = this.exec(args, stdin, op === '|' || !!to);
           this.code = r.code;
           if (r.clear) out = [];
-          if (op === '|') { stdin = r.out; return; }
-          out.push(...r.out);
+          if (r.ask) ask = r.ask;
+          if (r.open) open = r.open;
+          if (to && !r.code) {
+            try {
+              const path = this.resolve(to.name), old = to.op === '>>' ? this.stat(path)?.file || '' : '';
+              this.write(path, old + r.out.map(l => l + '\n').join(''), to.name);
+            } catch (e) { out.push(...e.message.split('\n')); this.code = 1; }
+          } else if (op === '|') { stdin = r.out; return; } else out.push(...r.out);
         }
         stdin = null;
         if (op === '&&') skip = skip || this.code !== 0; else if (op === '||') skip = this.code === 0; else skip = false;
       };
-      for (const t of toks) { if (t.op) flush(t.op); else cur.push(t.t); }
+      for (let i = 0; i < toks.length; i++) {
+        const t = toks[i];
+        if (t.op === '>' || t.op === '>>') {
+          if (!toks[i + 1]?.t) return fail("bash: syntax error near unexpected token `newline'", 2);
+          file = { op: t.op, name: toks[++i].t };
+        } else if (t.op) flush(t.op); else cur.push(...this.expand(t));
+      }
       flush(null);
-      return { out, code: this.code };
+      this.pending = ask;
+      return { out, code: this.code, ask, open };
     }
+    // 使用者在編輯器裡按了儲存
+    answer(text) {
+      const ask = this.pending; this.pending = null; this.clock += TICK;
+      if (!ask) return { out: [], code: 0 };
+      const r = this.guard(() => ask.done(text));
+      this.code = r.code; return r;
+    }
+    save(path, text) { this.clock += TICK; this.write(path, text); this.log.push({ save: path }); }
 
-    exec(args, stdin = null, piped = false) {
-      const [cmd, ...rest] = args;
+    guard(fn) {
       try {
-        const f = SHELL[cmd];
-        if (!f) return { out: [`bash: ${cmd}: command not found`, '【沙盒】輸入 help 看目前能用的指令。'], code: 127 };
-        const r = f(this, rest, stdin, piped);
-        return Array.isArray(r) ? { out: r, code: 0 } : r;
+        const r = fn();
+        return Array.isArray(r) ? { out: r, code: 0 } : { out: [], code: 0, ...r };
       } catch (e) {
         if (!(e instanceof GitError)) throw e;
         return { out: e.message.replace(/\n$/, '').split('\n'), code: e.code };
       }
+    }
+    exec(args, stdin = null, piped = false) {
+      const [cmd, ...rest] = args;
+      if (!Object.hasOwn(SHELL, cmd)) return { out: [`bash: ${cmd}: command not found`, '【沙盒】輸入 help 看目前能用的指令。'], code: 127 };
+      return this.guard(() => SHELL[cmd](this, rest, stdin, piped));
     }
 
     complete(text) {
@@ -120,18 +183,20 @@
       let pool;
       const prev = before.split(/\s+/);
       if (!before) pool = Object.keys(SHELL);
-      else if (before === 'git') pool = [...Object.keys(commands), 'clone'];
+      else if (before === 'git') pool = [...Object.keys(commands), 'clone', 'init'];
       else if (before === 'git bisect') pool = ['start', 'good', 'bad', 'reset', 'log', 'run'];
       else if (before === 'git submodule') pool = ['status', 'init', 'update'];
+      else if (before === 'git stash') pool = ['push', 'pop', 'list', 'show', 'apply', 'drop'];
       else if (before === 'git worktree') pool = ['add', 'list', 'remove'];
       else {
         const cut = word.lastIndexOf('/') + 1, dir = word.slice(0, cut), st = this.stat(this.resolve(dir || '.'));
         pool = st && st.dir ? st.dir.filter(n => word.slice(cut).startsWith('.') || !n.startsWith('.')).map(n => dir + n) : [];
         if (prev[0] === 'cd') pool = pool.filter(n => n.endsWith('/'));
         const repo = this.repoAt(this.cwd);
-        if (prev[0] === 'git' && repo) pool.push('HEAD', ...Object.keys(repo.branches), ...Object.keys(repo.tags));
-        if (word.startsWith('-') && prev[1] === 'submodule') pool = ['--init'];
-        if (word.startsWith('-') && prev[1] === 'log') pool = ['--oneline', '--stat', '--reverse'];
+        if (prev[0] === 'git' && repo) pool.push('HEAD', ...Object.keys(repo.branches), ...Object.keys(repo.tags), ...Object.keys(repo.remote).map(b => `origin/${b}`));
+        const opts = { submodule: ['--init'], log: ['--oneline', '--stat', '--reverse', '--graph', '--all'], commit: ['--amend', '--no-edit', '--message'], restore: ['--staged', '--source'], reset: ['--soft', '--mixed', '--hard'], diff: ['--staged', '--stat'],
+          pull: ['--rebase', '--no-rebase', '--ff-only'], rebase: ['--interactive', '--continue', '--abort', '--skip'], merge: ['--abort', '--continue', '--no-ff'], push: ['--set-upstream', '--force-with-lease'], rm: ['--cached'], 'cherry-pick': ['--continue', '--abort'], revert: ['--continue', '--abort', '--no-edit'] };
+        if (prev[0] === 'git' && word.startsWith('-') && opts[prev[1]]) pool = opts[prev[1]];
       }
       const hit = pool.filter(p => p.startsWith(word));
       if (!hit.length) return { text, list: [] };
@@ -143,24 +208,68 @@
   }
 
   // ---------- 只夠跑本案兩支腳本的 Python ----------
+  class PyError extends Error {}
   function pyEval(expr, vars) {
-    const m = /^(\w+|[\d.]+|float\("inf"\))(?:\s*(\/\/|\/)\s*(\w+))?$/.exec(expr.trim());
-    if (!m) throw new Error(`看不懂的運算式：${expr}`);
-    const val = s => (s === 'float("inf")' ? Infinity : s in vars ? vars[s] : Number(s));
-    if (!m[2]) return val(m[1]);
-    const q = val(m[1]) / val(m[3]);
-    return m[2] === '//' ? Math.floor(q) : q;
+    const toks = expr.match(/\d+\.?\d*(?:e-?\d+)?|\w+|"[^"]*"|'[^']*'|\/\/|\*\*|[-+*/(),]|\S/g) || []; let i = 0;
+    const eat = t => { if (toks[i] !== t) throw new PyError('SyntaxError: invalid syntax'); i++; };
+    const atom = () => {
+      const t = toks[i++];
+      if (t === '(') { const v = sum(); eat(')'); return v; }
+      if (t === '-') return -atom();
+      if (/^\d/.test(t || '')) return Number(t);
+      if (/^["']/.test(t || '')) return t.slice(1, -1);
+      if (toks[i] === '(' && ['float', 'min', 'max', 'abs', 'int'].includes(t)) {
+        i++; const args = []; while (toks[i] !== ')') { args.push(sum()); if (toks[i] === ',') i++; else break; } eat(')');
+        if (t === 'float') return /inf/i.test(args[0]) ? Infinity : Number(args[0]);
+        return t === 'min' ? Math.min(...args) : t === 'max' ? Math.max(...args) : t === 'abs' ? Math.abs(args[0]) : Math.trunc(args[0]);
+      }
+      if (t === 'True' || t === 'False') return t === 'True';
+      if (/^[A-Za-z_]\w*$/.test(t || '')) { if (!Object.hasOwn(vars, t)) throw new PyError(`NameError: name '${t}' is not defined`); return vars[t]; }
+      throw new PyError('SyntaxError: invalid syntax');
+    };
+    const product = () => {
+      let v = atom();
+      while (['*', '/', '//'].includes(toks[i])) {
+        const op = toks[i++], b = atom();
+        if (op !== '*' && b === 0) throw new PyError(op === '/' ? 'ZeroDivisionError: division by zero' : 'ZeroDivisionError: integer division or modulo by zero');
+        v = op === '*' ? v * b : op === '/' ? v / b : Math.floor(v / b);
+      }
+      return v;
+    };
+    const sum = () => { let v = product(); while (toks[i] === '+' || toks[i] === '-') v = toks[i++] === '+' ? v + product() : v - product(); return v; };
+    const v = sum();
+    if (i < toks.length) throw new PyError('SyntaxError: invalid syntax');
+    return v;
   }
+  const code = l => l.replace(/\s+#.*$|^#.*$/, '').trimEnd();
+  // 讀 config.py 的設定，再照 noise.py 的 noise_scale() 算出雜訊大小
   function noiseScale(files) {
-    const vars = {};
-    for (const l of files['config.py'].split('\n')) {
-      const m = /^([A-Z_]+) = ([^"].*)$/.exec(l);
-      if (m) vars[m[1]] = pyEval(m[2], vars);
+    if (files['config.py'] === undefined) throw new PyError("ModuleNotFoundError: No module named 'config'");
+    if (files['noise.py'] === undefined) throw new PyError("ModuleNotFoundError: No module named 'noise'");
+    if (/^(<{7}|={7}|>{7})/m.test(files['config.py'] + files['noise.py'])) throw new PyError('SyntaxError: invalid syntax（檔案裡還有合併衝突的標記）');
+    const config = {}, all = files['noise.py'].split('\n').map(code);
+    for (const l of files['config.py'].split('\n').map(code)) { const m = /^(\w+)\s*=\s*(.+)$/.exec(l); if (m) config[m[1]] = pyEval(m[2], config); else if (l) throw new PyError('SyntaxError: invalid syntax'); }
+    const vars = {}, imports = /^from config import (.+)$/m.exec(files['noise.py']);
+    for (const n of imports ? imports[1].split(',').map(x => x.trim()) : []) { if (!(n in config)) throw new PyError(`ImportError: cannot import name '${n}' from 'config'`); vars[n] = config[n]; }
+    for (const l of all) { const m = /^(\w+)\s*=\s*(.+)$/.exec(l); if (m) vars[m[1]] = pyEval(m[2], vars); }
+    const at = all.findIndex(l => /^def noise_scale\(\):$/.test(l));
+    if (at < 0) throw new PyError("ImportError: cannot import name 'noise_scale' from 'noise'");
+    let skipTo = null;
+    for (const l of all.slice(at + 1)) {
+      if (!l || /^\s*("{3}|'{3}).*\1$/.test(l)) continue;
+      const pad = /^ */.exec(l)[0].length, t = l.trim(); let m;
+      if (!pad) break;
+      if (skipTo !== null) { if (pad > skipTo) continue; skipTo = null; }
+      if ((m = /^if (.+?)(?:\s*(<=|>=|<|>|==)\s*(.+))?:$/.exec(t))) {
+        const a = pyEval(m[1], vars), b = m[2] && pyEval(m[3], vars);
+        if (!(m[2] ? { '<': a < b, '>': a > b, '<=': a <= b, '>=': a >= b, '==': a === b }[m[2]] : a)) skipTo = pad;
+      } else if ((m = /^return (.+)$/.exec(t))) return pyEval(m[1], vars);
+      else if ((m = /^(\w+)\s*=\s*(.+)$/.exec(t))) vars[m[1]] = pyEval(m[2], vars);
+      else throw new PyError('SyntaxError: invalid syntax');
     }
-    const scale = vars.SENSITIVITY / vars.EPSILON;
-    return files['noise.py'].includes('return min(0.0, scale)') ? Math.min(0, scale) : scale;
+    throw new PyError("TypeError: '>' not supported between instances of 'NoneType' and 'int'");
   }
-  const pyFloat = x => (Number.isInteger(x) ? x.toFixed(1) : String(x));
+  const pyFloat = x => (x === Infinity ? 'inf' : Number.isInteger(x) ? x.toFixed(1) : String(x));
 
   function python(w, args) {
     const file = args[0];
@@ -168,20 +277,25 @@
     const path = w.resolve(file), st = w.stat(path), repo = w.repoAt(path);
     if (!st || st.file === undefined) return { out: [`python3: can't open file '${path}': [Errno 2] No such file or directory`], code: 2 };
     const name = path.slice(repo.path.length + 1);
+    const crash = e => { if (!(e instanceof PyError)) throw e; return { out: ['Traceback (most recent call last):', `  File "${path}", line 5, in <module>`, e.message], code: 1 }; };
     if (name === 'check.py') {
-      const s = noiseScale(repo.work); w.noise = s;
-      w.log.push({ check: repo.at, path: repo.path, linked: repo.linked, scale: s });
-      return { out: [`noise scale = ${pyFloat(s)}`, s > 0 ? 'PASS: noise is added' : 'FAIL: published numbers are the raw numbers'], code: s > 0 ? 0 : 1 };
+      try {
+        const s = noiseScale(repo.files); w.noise = s;
+        w.log.push({ check: repo.at, path: repo.path, linked: repo.linked, scale: s });
+        return { out: [`noise scale = ${pyFloat(s)}`, s > 0 ? 'PASS: noise is added' : 'FAIL: published numbers are the raw numbers'], code: s > 0 ? 0 : 1 };
+      } catch (e) { return crash(e); }
     }
     if (name === 'report.py') {
       if (!repo.sub || w.cwd !== repo.path) return { out: ['Traceback (most recent call last):', `  File "${path}", line 5, in <module>`, '    from noise import noise_scale', "ModuleNotFoundError: No module named 'noise'"], code: 1 };
-      const s = noiseScale(repo.sub.work); w.noise = s;
-      return { out: ['Monthly visitors', `noise scale = ${pyFloat(s)}`, s > 0 ? 'OK to publish' : 'WARNING: these are the raw numbers!'], code: 0 };
+      try {
+        const s = noiseScale(repo.sub.files); w.noise = s;
+        return { out: ['Monthly visitors', `noise scale = ${pyFloat(s)}`, s > 0 ? 'OK to publish' : 'WARNING: these are the raw numbers!'], code: 0 };
+      } catch (e) { return crash(e); }
     }
     throw unsupported(`執行 ${name}（只能跑 check.py 和 report.py）`);
   }
 
-  const NOT_YET = ['add', 'commit', 'push', 'pull', 'fetch', 'merge', 'rebase', 'stash', 'reset', 'revert', 'restore', 'blame', 'cherry-pick', 'config', 'init', 'rm', 'mv', 'clean', 'reflog', 'subtree'];
+  const NOT_YET = ['blame', 'mv', 'clean', 'subtree', 'am', 'apply', 'archive', 'notes', 'grep', 'shortlog', 'sparse-checkout', 'gc', 'fsck', 'cat-file', 'range-diff', 'filter-branch', 'maintenance'];
 
   function git(w, args) {
     let cwd = w.cwd;
@@ -201,10 +315,17 @@
       if (w.repos.has(path)) throw new GitError(`fatal: destination path '${dir}' already exists and is not an empty directory.`);
       const repo = w.clone(pos[0], path);
       const out = [`Cloning into '${dir}'...`];
-      if (deep && repo.at.files['.gitmodules']) out.push(...commands.submodule(repo, ['update', '--init', '--recursive'], { world: w, cwd: path }));
+      if (deep && repo.pin) out.push(...commands.submodule(repo, ['update', '--init', '--recursive'], { world: w, cwd: path }));
       return out;
     }
-    if (NOT_YET.includes(sub)) throw unsupported(`git ${sub}（這個案件用不到）`);
+    if (sub === 'init') {
+      const bad = rest.find(a => a.startsWith('-')); if (bad) throw unsupported(`git init ${bad}`);
+      const path = w.resolve(rest[0] || '.', cwd);
+      if (w.repos.has(path)) return [`Reinitialized existing Git repository in ${path}/.git/`];
+      if (!w.isTop(path)) throw new GitError('【沙盒】請在家目錄（cd ~）用 git init <資料夾名> 開新的 repo。', 1);
+      w.init(path); return [`Initialized empty Git repository in ${path}/.git/`];
+    }
+    if (NOT_YET.includes(sub)) throw unsupported(`git ${sub}`);
     if (!Object.hasOwn(commands, sub)) throw new GitError(`git: '${sub}' is not a git command. See 'git --help'.`, 1);
     const repo = w.repoAt(cwd);
     if (!repo) throw new GitError('fatal: not a git repository (or any of the parent directories): .git');
@@ -212,12 +333,14 @@
   }
 
   const HELP = [
-    '檔案　ls [-a]　cd　pwd　cat　grep　head　tail　wc　echo　clear',
-    '執行　python3 <檔案>',
-    'git 　clone　status　log　show　diff　branch　tag　checkout　switch',
-    '　　　worktree　bisect　submodule　ls-tree　rev-parse　describe　remote',
-    '操作　Tab 補完，↑ ↓ 叫出舊指令，點輸出裡的編號可以貼到輸入列',
-    '交答案　submit <commit 編號>，或用案情旁邊的欄位',
+    '看檔案　　ls [-a]　cd　pwd　cat　grep　head　tail　wc',
+    '改檔案　　edit <檔案> 打開編輯器　echo 文字 >> 檔案　rm　touch',
+    '記錄　　　git status　add　commit　restore　rm　diff　log　show　revert',
+    '分頭行動　git branch　switch　merge　stash　fetch　pull　push',
+    '查案　　　git log -S　worktree　bisect',
+    '進階　　　git reset　reflog　cherry-pick　rebase　submodule',
+    '執行　　　python3 <檔案>',
+    '操作　　　Tab 補完，↑ ↓ 叫出舊指令，點輸出裡的編號可以貼到輸入列',
   ];
 
   const lines = (w, files, stdin) => (files.length ? files.flatMap(f => {
@@ -234,7 +357,29 @@
 
   const SHELL = {
     git,
-    rm: () => { throw new GitError('【沙盒】這裡不能刪檔案。要收掉 worktree，請用 git worktree remove。', 1); },
+    rm(w, args) {
+      const flags = args.filter(a => a.startsWith('-')).join(''), pos = args.filter(a => !a.startsWith('-')), rec = /r/i.test(flags), force = flags.includes('f');
+      if (!pos.length) throw new GitError('rm: missing operand', 1);
+      for (const p of pos) {
+        const path = w.resolve(p), repo = w.repoAt(path), st = w.stat(path);
+        if (!repo || path === repo.path || /^\/\.git(\/|$)/.test(path.slice(repo.path.length))) throw new GitError('【沙盒】這裡不能刪掉整個 repo。要收掉 worktree，請用 git worktree remove；要重來，按「重來這一關」。', 1);
+        if (!st) { if (force) continue; throw new GitError(`rm: cannot remove '${p}': No such file or directory`, 1); }
+        if (st.dir && !rec) throw new GitError(`rm: cannot remove '${p}': Is a directory`, 1);
+        const rel = path.slice(repo.path.length + 1);
+        for (const f of Object.keys(repo.files)) if (f === rel || f.startsWith(rel + '/')) delete repo.files[f];
+      }
+      return [];
+    },
+    touch(w, args) { for (const p of args) { const path = w.resolve(p); if (!w.stat(path)) w.write(path, '', p); } return []; },
+    mkdir: () => ['【沙盒】git 不記空資料夾，這裡也不用先建。直接 edit 資料夾/檔名 就會自動出現。'],
+    edit(w, args) {
+      const p = args.find(a => !a.startsWith('-'));
+      if (!p) throw new GitError('【沙盒】要打開哪個檔案？寫法是 edit <檔案>。', 1);
+      const path = w.resolve(p), st = w.stat(path);
+      if (st?.dir) throw new GitError(`【沙盒】${p} 是資料夾，編輯器只能打開檔案。`, 1);
+      if (!st) { w.write(path, '', p); delete w.repoAt(path).files[path.slice(w.repoAt(path).path.length + 1)]; }       // 先確認能寫
+      return { out: [], code: 0, open: { path, title: p, text: st ? st.file : '' } };
+    },
     python3: python, python,
     help: () => HELP,
     pwd: w => [w.cwd],
@@ -276,6 +421,8 @@
     },
     history: w => w.history.map((h, i) => `${String(i + 1).padStart(5)}  ${h}`),
   };
+
+  for (const alias of ['nano', 'vim', 'vi', 'code', 'emacs']) SHELL[alias] = SHELL.edit;
 
   root.Shell = { World, HOME, noiseScale };
 })(typeof window === 'undefined' ? globalThis : window);

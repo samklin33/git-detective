@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>消失的雜訊</title>
-<meta name="claude:search" content="A browser detective game in Traditional Chinese that teaches git log -S, git worktree, git bisect and git submodule in four cases. The player types commands into a sandbox terminal while illustrated scenes, including a line-up of forty suspect commits, react. Red pulp-detective look. Similar to SQL Murder Mystery, but for git.">
+<meta name="claude:search" content="A browser detective game in Traditional Chinese that teaches git in fifteen levels, from the first commit to submodules: staging, undoing, branches, merge conflicts, push and pull, stash, log -S, worktree, bisect, reflog, interactive rebase. The player types commands into a sandbox terminal and edits files while illustrated scenes, such as an evidence board of commits, react. Red pulp-detective look. Similar to SQL Murder Mystery, but for git.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&family=Noto+Sans+TC:wght@400;700;900&display=swap">
 <link rel="stylesheet" href="style.css">
@@ -18,6 +18,12 @@
   <section id="brief"></section>
   <section id="term" aria-label="終端機">
     <div id="screen" role="log" aria-live="polite" tabindex="0"></div>
+    <form id="editor" autocomplete="off">
+      <label for="etext" id="ename">檔案</label>
+      <textarea id="etext" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="enote"></textarea>
+      <p id="enote"></p>
+      <div class="row"><button type="submit">儲存</button><button type="button" id="ecancel">不儲存，關閉</button></div>
+    </form>
     <form id="line" autocomplete="off">
       <label for="cmd" id="prompt">~ $</label>
       <input id="cmd" name="cmd" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" aria-label="輸入指令">
@@ -34,8 +40,11 @@
 </main>
 <footer>人物、公司與網址都是虛構的。終端機是模擬的 git，不會動到你的電腦；進度只存在這個瀏覽器。</footer>
 <script src="src/git.js"></script>
+<script src="src/graph.js"></script>
+<script src="src/commands.js"></script>
 <script src="src/story.js"></script>
 <script src="src/shell.js"></script>
+<script src="src/levels.js"></script>
 <script src="src/ui.js"></script>
 </body>
 </html>

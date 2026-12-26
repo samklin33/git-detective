@@ -12,7 +12,7 @@ test('看歷史的指令：每個 commit 的 show、log 選項、checkout', () =
 
 test('答案判定', () => {
   const w = Story.build(0);
-  const box = Story.LEVELS.find(l => l.id === 'box'), lineup = Story.LEVELS.find(l => l.id === 'lineup');
+  const box = globalThis.Levels.LEVELS.find(l => l.id === 'box'), lineup = globalThis.Levels.LEVELS.find(l => l.id === 'lineup');
   assert.ok(box.judge(w.pinned.sha, w).ok); assert.ok(box.judge(w.pinned.sha.slice(0, 7), w).ok);
   assert.ok(lineup.judge(w.target.sha, w).ok);
   for (const c of [w.good, w.box.at(-1), w.report[0]]) { assert.ok(box.judge(c.sha, w).msg); assert.ok(lineup.judge(c.sha, w).msg); }

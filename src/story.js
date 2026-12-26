@@ -1,4 +1,4 @@
-// 案件資料：兩個虛構 repo 的歷史，以及每一關的文字、提示與判定。
+// 案件資料：noisebox 與 dp-report 兩個虛構 repo 的歷史。關卡在 levels.js。
 (function (root) {
   'use strict';
   const { makeCommit, ancestors, short } = root.Git;
@@ -6,8 +6,9 @@
   const PEOPLE = {
     zhe: ['Zhe', 'zhe@whitenoise.example'], wen: ['Wen', 'wen@whitenoise.example'],
     ray: ['Ray', 'ray@whitenoise.example'], mina: ['Mina', 'mina@whitenoise.example'],
+    you: ['You', 'you@whitenoise.example'],
   };
-  const URLS = { report: 'https://git.whitenoise.example/dp-report.git', noisebox: 'https://git.whitenoise.example/noisebox.git' };
+  const URLS = { report: 'https://git.whitenoise.example/dp-report.git', noisebox: 'https://git.whitenoise.example/noisebox.git', log: 'https://git.whitenoise.example/visitor-log.git' };
 
   // 編輯動作。rep 找不到目標就直接報錯，避免劇本悄悄壞掉。
   const put = (f, text) => files => { files[f] = text; };
@@ -125,7 +126,7 @@ sys.exit(1)
       files = { ...files };
       edits.forEach(e => e(files));
       const [name, email] = PEOPLE[who];
-      parent = makeCommit({ files, parent, name, email, time, msg });
+      parent = makeCommit({ files, parents: parent ? [parent] : [], name, email, time, msg });
       list.push(parent);
       time += stepSec + (list.length * 7919) % 9000;
     }
@@ -168,136 +169,33 @@ print("OK to publish" if scale > 0 else "WARNING: these are the raw numbers!")
     return {
       culprit, target, switchOn: touched[0], switchOff: touched[1], good, pinned, box, report,
       suspects: box.slice(BEFORE.length, BEFORE.length + mid.length),
-      remotes: { [URLS.report]: { tip: report[report.length - 1], tags: {} }, [URLS.noisebox]: { tip: early ? pinned : box[box.length - 1], tags: { 'v1.0': good } } },
+      remotes: { [URLS.report]: { branches: { main: report.at(-1) }, tags: {} }, [URLS.noisebox]: { branches: { main: early ? pinned : box.at(-1) }, tags: { 'v1.0': good } } },
     };
   }
 
-  // ---------- 關卡 ----------
-  // 順序跟著一般學 git 的進度：看歷史 → branch → 除錯 → 多個 repo
-  const LEVELS = [
-    {
-      id: 'trace', name: '消失的那一行', learn: 'git log、git show、git log -S', early: true,
-      story: ['白噪研究室每個月公布訪客統計。公布前一定要加雜訊，才不會洩漏任何一個人的行蹤。但 11 月公布的竟然就是原始數字，加雜訊的套件 noisebox 出了問題。',
-        'Mina 記得 Ray 以前在 noise.py 加過一個 DEBUG 開關，打開就沒有雜訊。Ray 說他早就拿掉了。現在的檔案裡確實找不到 DEBUG，但沒有人記得是哪一次改的。'],
-      task: '找出把 DEBUG 開關拿掉的 commit，證明 Ray 說的是真的。',
-      setup: [`git clone ${URLS.noisebox}`, 'cd noisebox'],
-      start: 'git log --oneline',
-      hints: [
-        'commit 訊息只是作者寫的一句話，不一定會提到 DEBUG。要找的是「內容曾經有這個字、後來沒有了」的地方。',
-        'git log -S 後面接一段文字，會列出讓這段文字「變多或變少」的 commit。加上去和拿掉都算。',
-        '輸入 git log -S DEBUG --oneline，會得到兩個 commit，上面的比較新。用 git show 接編號，看哪一個是拿掉的。',
-      ],
-      judge(sha, w) {
-        if (w.switchOff.sha.startsWith(sha)) return { ok: true };
-        if (w.switchOn.sha.startsWith(sha)) return { msg: '這是加上開關的 commit。要找的是後來拿掉它的那一個。' };
-        const c = w.box.find(x => x.sha.startsWith(sha));
-        return { msg: c ? '這個 commit 沒有動到 DEBUG 開關。用 git show 看看它改了什麼。' : '找不到這個編號，檢查一下有沒有貼錯。' };
-      },
-      quiz: {
-        title: '該用哪一種 log？',
-        items: [
-          { q: '想知道某個設定值是什麼時候出現在程式裡的。', a: ['git log -S 設定值', 'git log --grep=設定值', 'git log -- 檔名'], ok: 0,
-            why: '-S 找的是檔案內容。--grep 找的是 commit 訊息，作者沒寫就找不到。' },
-          { q: '想看 noise.py 一路以來被誰改過。', a: ['git log -S noise.py', 'git log -- noise.py', 'git show noise.py'], ok: 1,
-            why: '-- 後面接檔名，就只列出改過這個檔案的 commit。加上 -p 還會附上每次改了什麼。' },
-          { q: '只記得訊息裡寫過 changelog。', a: ['git log -S changelog', 'git log -- changelog', 'git log --grep=changelog'], ok: 2,
-            why: '找訊息用 --grep，找內容用 -S，找檔案用 --。' },
-        ],
-      },
-      wrap: 'Ray 是清白的：開關早就拿掉了，雜訊卻還是沒有回來，兇手另有其人。檔案裡已經不見的東西，歷史裡都還在，git log -S 可以把它找出來。',
-    },
-    {
-      id: 'desk', name: '兩個現場', learn: 'branch 與 git worktree', early: true,
-      story: ['Wen 說 noisebox 發布 v1.0 時，雜訊明明是正常的。要相信這句話，最好親自在 v1.0 跑一次 check.py。',
-        '可是你的實驗正在 noisebox 資料夾裡跑，要跑到晚上。config.py 也改到一半，還沒 commit。這個資料夾現在不能切到別的版本。'],
-      task: '不動到手上的修改，在 v1.0 執行 check.py。',
-      setup: [`git clone ${URLS.noisebox}`, 'cd noisebox'],
-      prepare: w => w.edit('/home/you/noisebox', 'config.py', t => t.replace('EPSILON = 1.0', 'EPSILON = 0.5')),
-      start: 'git status',
-      hints: [
-        '直接 git checkout v1.0 的話，git 會擋下來，因為會蓋掉你改到一半的 config.py。你需要的是第二個資料夾。',
-        'git worktree add <資料夾> <版本> 會從同一個 repo 再開一個資料夾，停在你指定的版本。把它開在旁邊，例如 ../old。',
-        '依序輸入：git worktree add ../old v1.0，cd ../old，python3 check.py。看完後 cd ../noisebox，再 git worktree remove ../old。',
-      ],
-      goals(world, w) {
-        const good = world.good, added = w.log.some(e => e.add === good), ran = w.log.some(e => e.check === good && e.linked);
-        const main = w.repos.get('/home/you/noisebox');
-        return [
-          { text: '從同一個 repo 開出第二個資料夾，停在 v1.0', done: added || ran },
-          { text: '在那個資料夾執行 check.py', done: ran },
-          { text: '收掉臨時資料夾，手上的修改都還在', done: ran && main.shared.trees.length === 1 && main.edited.includes('config.py') },
-        ];
-      },
-      quiz: {
-        title: '需要開第二個資料夾嗎？',
-        items: [
-          { q: '訓練正在跑，你想同時在另一個 branch 改程式。', a: ['直接切 branch', '用 git worktree 開第二個資料夾', '等訓練跑完'], ok: 1,
-            why: '切 branch 會把資料夾裡的檔案換掉，跑到一半的程式可能讀到別的版本。開第二個資料夾就互不影響。' },
-          { q: '只想看一眼 v1.0 的 config.py 長什麼樣。', a: ['git show v1.0:config.py', 'git worktree add ../old v1.0', 'git checkout v1.0'], ok: 0,
-            why: '只看一個檔案，用 git show 版本:檔名 最快，什麼都不用切換。要執行舊版程式時才需要資料夾。' },
-          { q: '你已經在 main 上，又執行 git worktree add ../b main，會怎麼樣？', a: ['兩個資料夾都在 main', 'main 會搬到新資料夾', 'git 會拒絕'], ok: 2,
-            why: '同一個 branch 同時只能在一個資料夾裡，否則兩邊各自 commit 會打架。給新資料夾開一個新 branch 就好。' },
-        ],
-      },
-      wrap: 'v1.0 確實有雜訊，所以東西是在那之後壞掉的。worktree 讓同一個 repo 同時攤開兩個版本，歷史和 branch 共用，不用重新 clone。用完記得 remove。',
-    },
-    {
-      id: 'lineup', name: '四十個嫌疑人', learn: 'git bisect', early: true,
-      story: ['現在的 noisebox 沒有雜訊，v1.0 有。從 v1.0 到現在，一共有 40 個 commit。',
-        '其中一個讓雜訊消失了。每個 commit 的訊息看起來都很無辜，也沒有人承認。noisebox 裡的 check.py 可以檢查「當下這個版本」有沒有雜訊。'],
-      task: '找出第一個讓雜訊消失的 commit。',
-      setup: [`git clone ${URLS.noisebox}`, 'cd noisebox'],
-      firstSetup: [`git clone --recurse-submodules ${URLS.report}`, 'cd dp-report'],     // 第一版存檔用的開場
-      start: 'python3 check.py',
-      hints: [
-        '不用一個一個查。如果中間那個 commit 是好的，兇手就在後半；是壞的，就在前半。每查一次，嫌疑人少一半。',
-        'git bisect 會幫你跳到中間。先 git bisect start，再告訴它現在是壞的（git bisect bad）、v1.0 是好的（git bisect good v1.0）。',
-        '每跳到一個 commit，就執行 python3 check.py。PASS 輸入 git bisect good，FAIL 輸入 git bisect bad，直到它說出 first bad commit。最後用 git show 看它改了什麼。',
-      ],
-      judge(sha, w) {
-        if (w.target.sha.startsWith(sha)) return { ok: true };
-        const i = w.suspects.findIndex(x => x.sha.startsWith(sha)), t = w.suspects.indexOf(w.target);
-        if (i >= 0) return { msg: i > t ? '這個 commit 的雜訊確實是壞的，但它不是第一個。在它之前就壞了。' : '這個 commit 還好好的，雜訊是在它之後才消失的。' };
-        if (w.good.sha.startsWith(sha)) return { msg: '這是 v1.0，雜訊正常。' };
-        return { msg: '嫌疑人名單裡沒有這個編號，檢查一下有沒有貼錯。' };
-      },
-      wrap: '二分搜尋查 40 個 commit，大約 5 到 6 次就夠；4,000 個也只要 12 次左右。條件是你有一個能判斷好壞的檢查，而且歷史是「之前都好、之後都壞」。',
-    },
-    {
-      id: 'box', name: '空的證物箱', learn: 'git submodule',
-      story: ['兇手抓到了。但公布原始數字的是報表專案 dp-report，它的加雜訊程式來自 noisebox 這個獨立的 repo。',
-        '你要確認報表用的是不是壞掉的版本。把報表專案抓下來，打開裝著 noisebox 的資料夾，裡面卻是空的。'],
-      task: '把 noisebox 拿到手，再查出：報表現在用的是 noisebox 的哪一個 commit？',
-      setup: [],
-      start: `git clone ${URLS.report}`,
-      hints: [
-        '先抓專案、進資料夾，再看看 vendor/noisebox 裡有什麼。.gitmodules 這個檔案會告訴你它原本該是什麼。',
-        'noisebox 是 submodule。主 repo 只記「哪個 repo、哪個 commit」，內容要另外抓。git submodule status 會列出它記的 commit，開頭的減號代表還沒抓。',
-        '依序輸入：git submodule update --init，然後 git submodule status。那串編號就是答案。',
-      ],
-      judge(sha, w) {
-        if (w.pinned.sha.startsWith(sha)) return { ok: true };
-        const c = w.box.find(x => x.sha.startsWith(sha));
-        if (c === w.box[w.box.length - 1]) return { msg: '這是 noisebox 上最新的 commit。但報表不會自動跟著最新版走，再看看主 repo 記的是哪一個。' };
-        if (c === w.good) return { msg: '這是 10 月報表用的版本，後來有人換過了。' };
-        if (c) return { msg: '這個 commit 確實在 noisebox 裡，但不是報表現在用的那一個。' };
-        if (w.report.some(x => x.sha.startsWith(sha))) return { msg: '這是報表專案自己的 commit。題目問的是 noisebox 的。' };
-        return { msg: '兩個 repo 裡都找不到這個編號，檢查一下有沒有貼錯。' };
-      },
-      quiz: {
-        title: '換你決定怎麼切 repo',
-        items: [
-          { q: '你要用一個熱門套件，完全不打算改它。', a: ['鎖定版本，當一般依賴', '用 submodule', '搬進自己的 repo'], ok: 0,
-            why: '不改它，就不需要它的 git 歷史。鎖定版本最省事，別人安裝時也不會拿到空資料夾。' },
-          { q: '你 fork 了一個套件並改了幾處，還想跟上原作者的更新。', a: ['鎖定版本，當一般依賴', '用 submodule 引入你的 fork', '複製貼上改過的檔案'], ok: 1,
-            why: '你需要在它的歷史上繼續 commit，又要讓主專案記住確切版本，這正是 submodule 的用途。改完記得先 push 子專案，再更新主專案。' },
-          { q: '兩份程式碼幾乎每次都要一起改。', a: ['拆成兩個 repo，用 submodule 連起來', '各自發版本，互相依賴', '放在同一個 repo'], ok: 2,
-            why: '拆開的話，每次改動都要動兩個 repo、更新一次指標。常一起改的東西就放一起。' },
-        ],
-      },
-      wrap: 'submodule 只是一個指標：主 repo 記下「哪個 repo 的哪個 commit」。所以 clone 完會是空的，也不會自動更新到最新版。報表記的那個 commit 在兇手之後，這就是原始數字被公布的原因。',
-    },
+  // ---------- 前兩章用的小 repo：visitor-log ----------
+  const HOURS = '# Opening hours\n\nNorth gate  09:00-18:00\nEast gate   09:00-18:00\n\nTimes are local time.\n';
+  const LOG = [
+    ['zhe', 'Start visitor log', put('README.md', '# visitor-log\n\nHow the lab counts visitors.\n')],
+    ['zhe', 'List gates with a counter', put('gates.md', '# Gates with a counter\n\n- North gate\n- East gate\n')],
+    ['wen', 'Write down opening hours', put('hours.md', HOURS)],
+    ['wen', 'Write counting rules', put('rules.md', '# Counting rules\n\nCount each person at most 3 times a day.\n\nDo not count deliveries.\n\nPublish on the first Friday of the month.\n')],
+    ['mina', 'Add July summary', put('summary/2026-07.md', '# July 2026\n\nVisitors: 1840\n')],
+    ['ray', 'Line up the hours table', rep('hours.md', 'North gate  09:00-18:00\nEast gate   09:00-18:00\n', 'North gate   09:00-18:00\nEast gate    09:00-13:00\n')],
+    ['mina', 'Add phone number to README', add('README.md', '\nQuestions? Call 5501.\n')],
+    ['wen', 'Explain deliveries', rep('rules.md', 'Do not count deliveries.', 'Do not count deliveries, even if they come inside.')],
+    ['zhe', 'Add closing day', add('hours.md', '\nClosed on Monday.\n')],
+    ['mina', 'Add August summary', put('summary/2026-08.md', '# August 2026\n\nVisitors: 2215\n')],
+    // 以下是玩家在第一章做的事，後面的關卡接著用
+    ['you', 'Add south gate', add('gates.md', '- South gate\n')],
+    ['you', 'Add September summary', put('summary/2026-09.md', '# September 2026\n\nVisitors: 2071\n'), put('.gitignore', 'raw/\n')],
+    ['you', 'Revert "Line up the hours table"', put('hours.md', HOURS + '\nClosed on Monday.\n')],
   ];
+  // days: 走到第幾天。1 剛報到，2 有了南門，3 有了 9 月摘要，4 修好開放時間
+  function visitorLog(days = 1) {
+    const log = chain(LOG.slice(0, 9 + days), Date.UTC(2026, 8, 1, 1, 0) / 1000, 86400);
+    return { log, slip: log[5], remotes: { [URLS.log]: { branches: { main: log.at(-1) }, tags: {} } } };
+  }
 
-  root.Story = { build, LEVELS, URLS, CULPRITS, ROUNDS: SLOTS.length, ancestors, short };
+  root.Story = { build, visitorLog, chain, put, add, rep, PEOPLE, URLS, CULPRITS, ROUNDS: SLOTS.length, ancestors, short };
 })(typeof window === 'undefined' ? globalThis : window);

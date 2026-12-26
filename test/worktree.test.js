@@ -16,7 +16,7 @@ test('worktree：開、查、切 branch、收掉，都和真 git 相同', () => 
     'git worktree add ../fix', 'git branch', 'git log --oneline -2', 'git worktree add -b hot ../hotfix v1.0', 'git worktree add -b hot ../again', 'git worktree list', 'git branch -a',
     'git switch fix', 'git branch -d hot', 'git worktree remove ../hotfix', 'git branch -d hot', 'git worktree remove ../fix', 'git worktree add ../fix', 'git worktree remove ../fix', 'git switch fix', 'git switch -', 'git branch -d fix', 'git branch -d fix',
     'git worktree add --detach ../d', 'git worktree list', 'git worktree remove ../d']) both(c, { deco: true });
-  assert.ok(w.repoAt(w.cwd).edited.length === 1, '手上的修改還在');
+  assert.ok(w.repoAt(w.cwd).unstaged.length === 1, '手上的修改還在');
 });
 
 test('branch：建立、切換、刪除', () => {
