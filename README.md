@@ -1,11 +1,18 @@
 # 消失的雜訊
 
-在瀏覽器裡玩的單機 git 偵探遊戲。用 git 指令查案，順便學會兩件事：
+在瀏覽器裡玩的單機 git 偵探遊戲。一個不會加雜訊的套件，四個案件：
 
-- **空的證物箱**：submodule 是什麼，為什麼 clone 完是空的，什麼時候才該用它
-- **四十個嫌疑人**：用 `git bisect` 在 40 個 commit 裡找出弄壞程式的那一個
+| 關卡 | 練什麼 |
+|---|---|
+| 消失的那一行 | 看歷史，用 `git log -S` 找出已經不在檔案裡的東西 |
+| 兩個現場 | 手上改到一半時，用 `git worktree` 同時打開另一個版本 |
+| 四十個嫌疑人 | 用 `git bisect` 在 40 個 commit 裡找出弄壞程式的那一個 |
+| 空的證物箱 | submodule 是什麼，為什麼 clone 完是空的，什麼時候才該用它 |
 
-破案後可以換一個兇手再玩，兇手的位置和手法都會變。
+順序參考 [Pro Git](https://git-scm.com/book)：看歷史、branch、除錯、submodule。
+那本書沒有教 worktree，這裡把它接在 branch 後面。關卡沒有上鎖，可以跳著玩。
+
+第三關破案後可以換一個兇手再玩，兇手的位置和手法都會變。
 
 ## 怎麼玩
 
@@ -17,7 +24,7 @@
 沙盒算出的 commit SHA 和真 git 相同。測試會用真的 git 和 Python 建出同一份歷史，
 執行同一串指令，再逐字比對輸出和 exit code（比對時用 git 2.43）。
 
-沙盒裡不能編輯檔案，所以沒有 `add`、`commit`、`push`、`merge` 這類指令。
+沙盒裡不能編輯檔案，所以沒有 `add`、`commit`、`stash`、`push`、`merge` 這類指令。
 遇到不支援的指令，會以「【沙盒】」開頭說明，不會假裝是 git 的錯誤訊息。
 
 ## 測試
@@ -37,4 +44,5 @@ npm test
 | `src/story.js` | 兩個 repo 的歷史、兇手、關卡文字與提示 |
 | `src/ui.js` | 畫面、旁白、存檔 |
 
-加關卡從 `src/story.js` 的 `LEVELS` 開始。還沒做的兩關：`git worktree` 和 `git log -S`。
+加關卡從 `src/story.js` 的 `LEVELS` 開始，場景圖在 `src/ui.js`。
+改動歷史會讓 commit 編號改變，舊存檔就接不起來；`FIRST_VERSION` 是處理這件事的例子。

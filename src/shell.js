@@ -25,7 +25,9 @@
   }
 
   class World {
-    constructor(remotes) { this.remotes = remotes; this.cwd = HOME; this.repos = new Map(); this.code = 0; this.noise = null; this.history = []; }
+    constructor(remotes) { this.remotes = remotes; this.cwd = HOME; this.repos = new Map(); this.code = 0; this.noise = null; this.history = [];
+      this.log = [];           // 關卡判定用：做過哪些事
+    }
 
     clone(url, path, parentRepo = null) {
       const origin = this.remotes[url] || this.remotes[`${url}.git`];
@@ -34,9 +36,17 @@
       this.repos.set(path, r);
       return r;
     }
-    resolve(p = '~') {
+    link(repo, path) {
+      const r = new Repo(repo.origin, repo.url, { path, linkedTo: repo });
+      this.repos.set(path, r);
+      return r;
+    }
+    isTop(path) { return path.startsWith(HOME + '/') && path.lastIndexOf('/') === HOME.length; }
+    // 關卡開場用：放一份還沒提交的修改
+    edit(repoPath, file, change) { const r = this.repos.get(repoPath); r.dirty[file] = change(r.at.files[file]); }
+    resolve(p = '~', from = this.cwd) {
       if (p === '~' || p.startsWith('~/')) p = HOME + p.slice(1);
-      const parts = p.startsWith('/') ? [] : this.cwd.split('/').filter(Boolean);
+      const parts = p.startsWith('/') ? [] : from.split('/').filter(Boolean);
       for (const s of p.split('/')) { if (s === '..') parts.pop(); else if (s && s !== '.') parts.push(s); }
       return '/' + parts.join('/');
     }
@@ -51,11 +61,13 @@
       if (path === HOME) return { dir: [...this.repos.keys()].filter(p => p.lastIndexOf('/') === HOME.length).map(p => p.slice(HOME.length + 1) + '/') };
       const repo = this.repoAt(path);
       if (!repo) return null;
-      const files = repo.at.files, rel = path.slice(repo.path.length + 1);
+      const files = repo.work, rel = path.slice(repo.path.length + 1);
+      const pointer = repo.linked || repo.parentRepo;        // 這兩種資料夾的 .git 是一個檔案，不是資料夾
+      if (rel === '.git' && pointer) return { file: `gitdir: ${repo.linked ? `${repo.shared.trees[0].path}/.git/worktrees/${path.split('/').at(-2)}` : '../../.git/modules/vendor/noisebox'}\n` };
       if (typeof files[rel] === 'string') return { file: files[rel] };
       if (rel && files[rel] && isLink(files[rel])) return { dir: [] };       // submodule 還沒抓
       const pre = rel ? rel + '/' : '';
-      const names = new Set(rel ? [] : ['.git/']);
+      const names = new Set(rel ? [] : [pointer ? '.git' : '.git/']);
       for (const f of Object.keys(files)) if (f.startsWith(pre)) {
         const [head, ...more] = f.slice(pre.length).split('/');
         names.add(head + (more.length || isLink(files[f]) ? '/' : ''));
@@ -111,12 +123,13 @@
       else if (before === 'git') pool = [...Object.keys(commands), 'clone'];
       else if (before === 'git bisect') pool = ['start', 'good', 'bad', 'reset', 'log', 'run'];
       else if (before === 'git submodule') pool = ['status', 'init', 'update'];
+      else if (before === 'git worktree') pool = ['add', 'list', 'remove'];
       else {
         const cut = word.lastIndexOf('/') + 1, dir = word.slice(0, cut), st = this.stat(this.resolve(dir || '.'));
         pool = st && st.dir ? st.dir.filter(n => word.slice(cut).startsWith('.') || !n.startsWith('.')).map(n => dir + n) : [];
         if (prev[0] === 'cd') pool = pool.filter(n => n.endsWith('/'));
         const repo = this.repoAt(this.cwd);
-        if (prev[0] === 'git' && repo) pool.push('HEAD', 'main', ...Object.keys(repo.tags));
+        if (prev[0] === 'git' && repo) pool.push('HEAD', ...Object.keys(repo.branches), ...Object.keys(repo.tags));
         if (word.startsWith('-') && prev[1] === 'submodule') pool = ['--init'];
         if (word.startsWith('-') && prev[1] === 'log') pool = ['--oneline', '--stat', '--reverse'];
       }
@@ -156,18 +169,19 @@
     if (!st || st.file === undefined) return { out: [`python3: can't open file '${path}': [Errno 2] No such file or directory`], code: 2 };
     const name = path.slice(repo.path.length + 1);
     if (name === 'check.py') {
-      const s = noiseScale(repo.at.files); w.noise = s;
+      const s = noiseScale(repo.work); w.noise = s;
+      w.log.push({ check: repo.at, path: repo.path, linked: repo.linked, scale: s });
       return { out: [`noise scale = ${pyFloat(s)}`, s > 0 ? 'PASS: noise is added' : 'FAIL: published numbers are the raw numbers'], code: s > 0 ? 0 : 1 };
     }
     if (name === 'report.py') {
       if (!repo.sub || w.cwd !== repo.path) return { out: ['Traceback (most recent call last):', `  File "${path}", line 5, in <module>`, '    from noise import noise_scale', "ModuleNotFoundError: No module named 'noise'"], code: 1 };
-      const s = noiseScale(repo.sub.at.files); w.noise = s;
+      const s = noiseScale(repo.sub.work); w.noise = s;
       return { out: ['Monthly visitors', `noise scale = ${pyFloat(s)}`, s > 0 ? 'OK to publish' : 'WARNING: these are the raw numbers!'], code: 0 };
     }
     throw unsupported(`執行 ${name}（只能跑 check.py 和 report.py）`);
   }
 
-  const NOT_YET = ['add', 'commit', 'push', 'pull', 'fetch', 'merge', 'rebase', 'stash', 'reset', 'revert', 'restore', 'blame', 'worktree', 'cherry-pick', 'config', 'init', 'rm', 'mv', 'clean', 'reflog', 'subtree'];
+  const NOT_YET = ['add', 'commit', 'push', 'pull', 'fetch', 'merge', 'rebase', 'stash', 'reset', 'revert', 'restore', 'blame', 'cherry-pick', 'config', 'init', 'rm', 'mv', 'clean', 'reflog', 'subtree'];
 
   function git(w, args) {
     let cwd = w.cwd;
@@ -183,7 +197,7 @@
       if (!pos.length) throw new GitError('fatal: You must specify a repository to clone.', 129);
       const dir = pos[1] || pos[0].replace(/\/$/, '').split('/').pop().replace(/\.git$/, '');
       const path = w.resolve(dir);
-      if (cwd !== HOME || path.lastIndexOf('/') !== HOME.length) throw new GitError('【沙盒】請回到家目錄（cd ~）再 clone。', 1);
+      if (cwd !== HOME || !w.isTop(path)) throw new GitError('【沙盒】請回到家目錄（cd ~）再 clone。', 1);
       if (w.repos.has(path)) throw new GitError(`fatal: destination path '${dir}' already exists and is not an empty directory.`);
       const repo = w.clone(pos[0], path);
       const out = [`Cloning into '${dir}'...`];
@@ -201,7 +215,7 @@
     '檔案　ls [-a]　cd　pwd　cat　grep　head　tail　wc　echo　clear',
     '執行　python3 <檔案>',
     'git 　clone　status　log　show　diff　branch　tag　checkout　switch',
-    '　　　submodule　bisect　ls-tree　rev-parse　describe　remote',
+    '　　　worktree　bisect　submodule　ls-tree　rev-parse　describe　remote',
     '操作　Tab 補完，↑ ↓ 叫出舊指令，點輸出裡的編號可以貼到輸入列',
     '交答案　submit <commit 編號>，或用案情旁邊的欄位',
   ];
@@ -220,6 +234,7 @@
 
   const SHELL = {
     git,
+    rm: () => { throw new GitError('【沙盒】這裡不能刪檔案。要收掉 worktree，請用 git worktree remove。', 1); },
     python3: python, python,
     help: () => HELP,
     pwd: w => [w.cwd],

@@ -6,8 +6,8 @@
   const KEY = 'git-detective-v1';
   const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
 
-  const blank = () => ({ cmds: [], hints: 0, solved: false, picks: {}, round: 0 });
-  let state = { level: 'box', play: {} };
+  const blank = () => ({ cmds: [], hints: 0, solved: false, picks: {}, round: 0, v: 2 });       // v: 開場設定的版本，沒有就是第一版存檔
+  let state = { level: LEVELS[0].id, play: {} };
   let world, w, seen, hist = 0;
   const lv = () => LEVELS.find(l => l.id === state.level) || LEVELS[0];
   const play = () => (state.play[lv().id] ||= blank());
@@ -50,11 +50,20 @@
     for (const l of r.out) print(l, !isDiff ? '' : /^\+/.test(l) ? 'add' : /^-/.test(l) ? 'del' : /^@@/.test(l) ? 'hunk' : '');
     const note = narrate(line, r, before);
     if (note) say(note);
+    checkGoals();
+  }
+
+  // 沒有「提交答案」的關卡：做到就算
+  function checkGoals() {
+    const l = lv(), p = play();
+    if (!l.goals || p.solved || !l.goals(world, w).every(g => g.done)) return;
+    p.solved = true;
+    say('三件事都做到了。結案報告出來了，往下還有題目。');
   }
 
   // ---------- 旁白：每句只說一次 ----------
   const mainRepo = () => w.repos.get(`${HOME}/dp-report`) || [...w.repos.values()].find(r => r.url.includes('dp-report'));
-  const boxRepo = () => mainRepo()?.sub || [...w.repos.values()].find(r => r.url.includes('noisebox')) || null;
+  const boxRepo = () => mainRepo()?.sub || (w.repoAt(w.cwd)?.url.includes('noisebox') && w.repoAt(w.cwd)) || [...w.repos.values()].find(r => r.url.includes('noisebox')) || null;
   function snapshot() {
     const b = boxRepo();
     return { box: !!mainRepo()?.sub, at: b?.at, checked: seen.checked, marks: b?.bisect ? b.bisect.good.length + (b.bisect.bad ? 1 : 0) : 0 };
@@ -69,6 +78,24 @@
       if (/^ls\b/.test(line) && !r.out.length && !main?.sub) return once('empty', '空的。東西沒有遺失，只是還沒抓下來。');
       if (/^git (log|show|status)/.test(line) && here === main && main && !main.sub && w.cwd.includes('/vendor/')) return once('outer', '小心：箱子還是空的，這裡沒有 noisebox 的 git。你看到的是外層報表專案的歷史。');
       if (main?.subMoved && was.at !== main.sub.at) return once('moved', '你換掉了箱子裡的版本，但主 repo 記的編號沒有變，所以 git status 會說 new commits。');
+      return '';
+    }
+    if (lv().id === 'trace') {
+      if (/^git log\b.*-S\s*["']?DEBUG/.test(line) && r.out.length) { seen.traced = true; return once('traced', '兩個 commit 動過 DEBUG。上面的比較新，用 git show 看哪一個是拿掉的。'); }
+      if (/^git log --oneline$/.test(line)) return once('list', '四十幾個 commit，沒有一句提到 DEBUG。只看訊息是找不到的。');
+      if (/^grep\b.*DEBUG/.test(line) && r.code) return once('grep', '現在的檔案裡沒有，但歷史裡有。');
+      if (/--grep=.*debug/i.test(line) && !r.out.length) return once('msg', '--grep 找的是 commit 訊息，不是檔案內容。');
+      return '';
+    }
+    if (lv().id === 'desk') {
+      const last = w.log.at(-1);
+      if (/overwritten by checkout/.test(r.out.join())) return once('blocked', 'git 擋下來了，不然你改到一半的 config.py 會被蓋掉。這個資料夾先別動。');
+      if (/^git stash/.test(line)) return once('stash', 'stash 平常是個好辦法，但實驗還在這個資料夾裡跑，檔案不能換掉。');
+      if (/^git clone/.test(line) && !r.code) return once('clone', '再 clone 一份也行，只是整份歷史又抓了一次，兩邊的 branch 也互不相通。試試從原本的 repo 開第二個資料夾。');
+      if (/^git worktree add/.test(line) && r.code && /already used by/.test(r.out.join())) return once('taken', '同一個 branch 不能同時在兩個資料夾裡。');
+      if (/^git worktree add/.test(line) && !r.code) return last.add === world.good ? once('desk', '多了一張桌子，原本的資料夾沒有動。過去看看。') : once('wrongdesk', '資料夾開好了，但它不是停在 v1.0。可以 remove 之後重開，或進去再切版本。');
+      if (/check\.py/.test(line) && last?.check === world.good && last.linked) return once('ran', 'Wen 說得沒錯，v1.0 有雜訊。看完了，記得把臨時資料夾收掉。');
+      if (/check\.py/.test(line) && last?.check && last.check !== world.good) return once('notold', '這是現在的版本，沒有雜訊。要跑的是 v1.0。');
       return '';
     }
     const b = box?.bisect;
@@ -86,6 +113,7 @@
   function submit(raw) {
     const sha = String(raw || '').trim().toLowerCase(), p = play();
     let msg;
+    if (lv().goals) { say('這一關不用交編號，把清單上的三件事做完就結案。'); bottom(); return; }
     if (!/^[0-9a-f]{4,40}$/.test(sha)) msg = '請貼 commit 編號，至少 4 碼，例如 1a2b3c4。';
     else {
       const v = lv().judge(sha, world);
@@ -110,19 +138,28 @@
     root.replaceChildren();
     if (p.solved) {
       const c = el('div', { className: 'closed' }, el('div', { className: 'stamp', textContent: '結案' }), el('p', { textContent: l.wrap }));
-      if (l.id === 'box') {
+      if (l.quiz) {
         c.append(el('h2', { textContent: l.quiz.title }));
         l.quiz.items.forEach((q, i) => c.append(quizItem(q.q, i, q.a, q.ok, q.why)));
-        c.append(el('div', { className: 'row' }, el('button', { type: 'button', textContent: '下一關：四十個嫌疑人', onclick: () => open('lineup') })));
-      } else {
-        const n = p.cmds.filter(x => /check\.py/.test(x) && !/bisect run/.test(x)).length;
-        c.append(el('p', { textContent: `${world.culprit.msg}（${world.culprit.who === 'ray' ? 'Ray' : world.culprit.who === 'wen' ? 'Wen' : 'Mina'}）。你${n ? `手動執行了 ${n} 次 check.py` : '沒有手動執行 check.py'}，看了 ${p.hints} 個提示。` }));
-        c.append(quizItem('為什麼這個改動會讓雜訊消失？先用 git show 看過再回答。', 'why', CULPRITS.map(x => x.why.split('，').slice(0, 2).join('，').replace(/。$/, '') + '。'), CULPRITS.indexOf(world.culprit), world.culprit.why));
-        c.append(el('p', { textContent: '隔一週再來，換一個兇手，不看提示破案。做得到就代表你學會了。' }),
-          el('div', { className: 'row' }, el('button', { type: 'button', textContent: '換一個兇手再玩', onclick: () => { state.play.lineup = { ...blank(), round: (p.round + 1) % ROUNDS }; open('lineup'); } })));
       }
+      const row = el('div', { className: 'row' }), next = LEVELS[LEVELS.indexOf(l) + 1];
+      if (l.id === 'lineup') {
+        const n = p.cmds.filter(x => /check\.py/.test(x) && !/bisect run/.test(x)).length;
+        c.append(el('p', { textContent: `${world.culprit.msg}（${world.target.name}）。你${n ? `手動執行了 ${n} 次 check.py` : '沒有手動執行 check.py'}，看了 ${p.hints} 個提示。` }));
+        c.append(quizItem('為什麼這個改動會讓雜訊消失？先用 git show 看過再回答。', 'why', CULPRITS.map(x => x.why.split('，').slice(0, 2).join('，').replace(/。$/, '') + '。'), CULPRITS.indexOf(world.culprit), world.culprit.why));
+        c.append(el('p', { textContent: '隔一週再來，換一個兇手，不看提示破案。做得到就代表你學會了。' }));
+        row.append(el('button', { type: 'button', className: next ? 'ghost' : '', textContent: '換一個兇手再玩', onclick: () => { state.play.lineup = { ...blank(), round: (p.round + 1) % ROUNDS }; open('lineup'); } }));
+      }
+      if (next) row.prepend(el('button', { type: 'button', textContent: `下一關：${next.name}`, onclick: () => { open(next.id); scrollTo(0, 0); } }));
+      else {
+        const left = LEVELS.filter(x => !state.play[x.id]?.solved);
+        if (left.length) row.append(el('button', { type: 'button', textContent: `還沒結案：${left[0].name}`, onclick: () => { open(left[0].id); scrollTo(0, 0); } }));
+        else c.append(el('p', { textContent: '四關全部結案。過一週回到「四十個嫌疑人」，換一個兇手再抓一次。' }));
+      }
+      c.append(row);
       root.append(c); return;
     }
+    if (l.goals) root.append(el('h3', { textContent: '要做到的事' }), el('ul', { className: 'goals' }, ...l.goals(world, w).map(g => el('li', { className: g.done ? 'done' : '', textContent: g.text + (g.done ? '（完成）' : '') }))));
     const input = el('input', { id: 'sha', type: 'text', placeholder: 'commit 編號', autocomplete: 'off', spellcheck: false });
     input.setAttribute('autocapitalize', 'off'); input.setAttribute('aria-label', 'commit 編號');
     const f = el('form', {}, input, el('button', { textContent: '提交' }));
@@ -131,12 +168,13 @@
     const hints = el('div', { id: 'hints' });
     if (p.hints) hints.append(el('ol', {}, ...l.hints.slice(0, p.hints).map(h => el('li', { textContent: h }))));
     if (p.hints < l.hints.length) hints.append(el('button', { type: 'button', className: 'ghost', textContent: p.hints ? `再給一個提示（剩 ${l.hints.length - p.hints} 個）` : '卡住了，給我提示', onclick: () => { p.hints++; save(); drawAnswer(); } }));
-    root.append(el('h3', { textContent: '提交答案' }), f, out, hints);
+    if (!l.goals) root.append(el('h3', { textContent: '提交答案' }), f, out);
+    root.append(hints);
   }
 
   function drawBrief() {
     const l = lv();
-    $('brief').replaceChildren(el('h2', { textContent: l.name }), ...l.story.map(t => el('p', { textContent: t })), el('p', { className: 'task', textContent: l.task }));
+    $('brief').replaceChildren(el('h2', { textContent: l.name }), el('p', { className: 'learn', textContent: `這一關練 ${l.learn}` }), ...l.story.map(t => el('p', { textContent: t })), el('p', { className: 'task', textContent: l.task }));
   }
   function drawTabs() {
     $('tabs').replaceChildren(...LEVELS.map(l => {
@@ -156,18 +194,64 @@
     return d;
   };
 
+  const room = `<path d="M0 0h800v330H0z" fill="var(--red)"/><path d="M560 0 800 0V330H330z" fill="#fff" opacity=".09"/>
+<path d="M0 262h800v68H0z" fill="#1d1216" opacity=".32"/>`;
+  // 說明文字放在圖外面，手機上才不會跟著圖縮小
+  const caption = (t, note = '') => `<p class="cap"><b>${t}</b>${note ? `<span>${note}</span>` : ''}</p>`;
+  const tv = s => `<g><path d="M52 96h190a10 10 0 0 1 10 10v128a10 10 0 0 1-10 10H52a10 10 0 0 1-10-10V106a10 10 0 0 1 10-10z" fill="#1d1216"/><path d="M92 244h110l12 18H80z" fill="#120a0d"/><path d="M110 96 78 46M176 96l36-56" stroke="#1d1216" stroke-width="5" stroke-linecap="round"/>
+<path d="M58 112h146v114H58z" fill="${s === null ? '#5b4048' : '#8be0f2'}"/><path d="M58 112h70l-50 114H58z" fill="#fff" opacity=".16"/>
+<path d="${wave(s === null ? 0 : s, 62, 164, 138, 38)}" fill="none" stroke="#1d1216" stroke-width="4" stroke-linejoin="round"/>
+<text x="131" y="217" text-anchor="middle" font-size="14" font-weight="700" fill="#1d1216">${s === null ? '尚未檢查' : `noise = ${s.toFixed(1)}`}</text><circle cx="228" cy="132" r="9" fill="#dd3b28"/><circle cx="228" cy="162" r="9" fill="#ffd9d0"/></g>`;
+  const detective = (x, y, happy) => `<g transform="translate(${x} ${y})"><ellipse cx="0" cy="284" rx="78" ry="11" fill="#1d1216" opacity=".4"/>
+<path d="M-62 284c-6-70 0-118 30-134h64c30 16 36 64 30 134z" fill="#33212a"/><path d="M0 150h32c30 16 36 64 30 134H18z" fill="#1d1216"/><path d="M-22 150 0 186l22-36z" fill="#fff"/><path d="M-5 166h10l5 50-10 14-10-14z" fill="#dd3b28"/>
+<path d="M-30 92c0-34 60-34 60 0v26c0 38-60 38-60 0z" fill="#f3b28f"/><path d="M8 68c14 4 22 12 22 24v26c0 18-14 28-28 28 10-22 14-52 6-78z" fill="#d98c66"/>
+<path d="M-66 84h132c-6 10-126 10-132 0z" fill="#1d1216"/><path d="M-38 84c0-46 14-52 38-44 24-8 38-2 38 44z" fill="#33212a"/><path d="M-38 74h76v10h-76z" fill="#dd3b28"/>
+<circle cx="-13" cy="104" r="4" fill="#1d1216"/><circle cx="13" cy="104" r="4" fill="#1d1216"/><path d="M-9 ${happy ? 128 : 131}q9 ${happy ? 8 : -6} 18 0" fill="none" stroke="#1d1216" stroke-width="4" stroke-linecap="round"/>
+<path d="M-50 196c-26 14-44 10-60-8" stroke="#33212a" stroke-width="24" fill="none" stroke-linecap="round"/><circle cx="-112" cy="182" r="12" fill="#f3b28f"/><path d="m-112 180-10-28" stroke="#1d1216" stroke-width="8" stroke-linecap="round"/><circle cx="-131" cy="126" r="28" fill="#8be0f2" fill-opacity=".45" stroke="#1d1216" stroke-width="7"/></g>`;
+
+  // 第一關：noise.py 的現在，以及一整排歷史
+  function traceScene() {
+    const list = world.box.slice(0, world.box.indexOf(world.pinned) + 1), on = list.indexOf(world.switchOn), off = list.indexOf(world.switchOff);
+    const solved = play().solved, known = seen.traced || solved, label = solved ? 'Ray 說的是真的' : known ? '有兩個版本動過它' : '這裡少了一行';
+    const code = [['def noise_scale():', 0], ['', 1], ['scale = ...', 16], ['return scale', 16]];
+    const page = `<path d="M50 62h250l34 34v170H50z" fill="#fff"/><path d="M300 62v34h34z" fill="#e9c5bd"/><text x="68" y="90" font-size="17" font-weight="700" fill="#b52d1d">noise.py</text>
+${code.map(([t, dx], i) => (dx === 1 ? `<path d="M80 ${102 + i * 34}h200v28H80z" fill="${known ? '#8be0f2' : 'none'}" stroke="#b52d1d" stroke-width="3" stroke-dasharray="7 6"/><text x="180" y="${122 + i * 34}" text-anchor="middle" font-size="16" font-weight="700" fill="#1d1216">${known ? 'DEBUG = False' : 'DEBUG ?'}</text>` : `<text x="${68 + dx}" y="${122 + i * 34}" font-size="16" fill="#1d1216">${t}</text>`)).join('')}`;
+    const step = 700 / list.length, bar = list.map((c, i) => {
+      const inside = known && i >= on && i < off;
+      return `<path d="M${(50 + i * step).toFixed(1)} ${inside ? 280 : 288}h${(step - 4).toFixed(1)}v${inside ? 38 : 30}h-${(step - 4).toFixed(1)}z" fill="${inside ? '#8be0f2' : '#1d1216'}"/>`;
+    }).join('');
+    return `${caption(label, known ? '藍色這段期間，DEBUG 開關還在' : '每一格是一個 commit，左邊最舊')}<svg class="box" viewBox="0 30 800 300" role="img" aria-label="${label}">${room}<g font-family="var(--mono)"><path d="M62 74h250l34 34v170H62z" fill="#1d1216" opacity=".35"/>${page}</g>
+${bar}${detective(690, 0, known)}</svg>`;
+  }
+
+  // 第二關：每個 worktree 一張桌子
+  function deskScene() {
+    const main = w.repos.get(`${HOME}/noisebox`), trees = main.shared.trees, solved = play().solved;
+    const second = trees.find(t => t.linked && t.path === w.cwd) || trees.find(t => t.linked);
+    const last = t => w.log.filter(e => e.check && e.path === t.path).at(-1);
+    const name = t => t.head.branch || Object.keys(t.tags).find(k => t.tags[k] === t.at) || short(t.at.sha);
+    const desk = (x, t, busy) => {
+      const c = t && last(t), here = t && w.repoAt(w.cwd) === t;
+      if (!t) return `<g transform="translate(${x} 0)"><path d="M30 104h170v112H30zM0 230h230v18H0z" fill="none" stroke="#fff" stroke-width="3" stroke-dasharray="9 8" opacity=".75"/><text x="115" y="166" text-anchor="middle" font-size="17" font-weight="700" fill="#fff">${solved ? '已經收掉' : '還沒有第二張桌子'}</text></g>`;
+      return `<g transform="translate(${x} 0)"><ellipse cx="115" cy="292" rx="128" ry="10" fill="#1d1216" opacity=".4"/><path d="M8 246h14v46H8zM208 246h14v46h-14z" fill="#6b3a22"/><path d="M-8 230h246v18H-8z" fill="#d79a63"/><path d="M-8 230h246v6H-8z" fill="#efb982"/>
+<path d="M100 214h30v16h-30z" fill="#120a0d"/><path d="M36 92h158a8 8 0 0 1 8 8v108a8 8 0 0 1-8 8H36a8 8 0 0 1-8-8V100a8 8 0 0 1 8-8z" fill="${here ? '#fff' : '#1d1216'}"/><path d="M38 102h154v104H38z" fill="${c ? '#8be0f2' : '#ffd9d0'}"/>
+<g font-family="var(--mono)" fill="#1d1216"><text x="50" y="126" font-size="16" font-weight="700">${t.path.split('/').pop().slice(0, 13).replace(/[<&]/g, '')}</text><text x="50" y="146" font-size="14">${name(t).slice(0, 15).replace(/[<&]/g, '')}</text></g>
+<path d="${wave(c ? c.scale : 0, 50, 168, 130, 14)}" fill="none" stroke="#1d1216" stroke-width="3"/><text x="50" y="198" font-size="13" font-weight="700" fill="#1d1216">${c ? `noise = ${c.scale.toFixed(1)}` : '尚未檢查'}</text>
+${busy ? '<path d="M50 60h128v24H50z" fill="#fff"/><path d="M50 60h84v24H50z" fill="#ffd9d0"/><text x="114" y="77" text-anchor="middle" font-size="13" font-weight="700" fill="#1d1216">實驗執行中</text><path d="M206 206h22v24h-22z" fill="#fff"/><path d="M228 211q12 0 10 8t-10 6" fill="none" stroke="#fff" stroke-width="4"/>' : ''}</g>`;
+    };
+    const label = second ? '兩張桌子，同一個 repo' : solved ? '桌子收好了，實驗還在跑' : '這張桌子不能動';
+    return `${caption(label)}<svg class="box" viewBox="0 30 800 300" role="img" aria-label="${label}">${room}${desk(40, main, true)}${desk(320, second, false)}${detective(700, 0, !!second || solved)}</svg>`;
+  }
+
   function boxScene() {
     const main = mainRepo(), full = !!main?.sub, solved = play().solved;
     const label = !main ? '還沒抓專案' : full ? '證物已到手' : '箱子是空的';
     const paper = (x, y, r, name, c) => `<g transform="translate(${x} ${full ? y : 235}) rotate(${r})" opacity="${full ? 1 : 0}"><path d="M0 0h74l14 14v96H0z" fill="${c}"/><path d="M74 0v14h14z" fill="#1d1216" opacity=".25"/><path d="M10 34h56M10 46h64M10 58h48" stroke="#1d1216" stroke-width="4" opacity=".35"/><text x="9" y="22" font-size="13" font-weight="700" fill="#1d1216">${name}</text></g>`;
     const s = w.noise;
-    return `<svg class="box" viewBox="0 0 800 330" role="img" aria-label="${label}">
-<path d="M0 0h800v330H0z" fill="var(--red)"/><path d="M560 0 800 0V330H330z" fill="#fff" opacity=".09"/>
-<path d="M0 262h800v68H0z" fill="#1d1216" opacity=".32"/>
-<g><path d="M52 96h190a10 10 0 0 1 10 10v128a10 10 0 0 1-10 10H52a10 10 0 0 1-10-10V106a10 10 0 0 1 10-10z" fill="#1d1216"/><path d="M92 244h110l12 18H80z" fill="#120a0d"/><path d="M110 96 78 46M176 96l36-56" stroke="#1d1216" stroke-width="5" stroke-linecap="round"/>
-<path d="M58 112h146v114H58z" fill="${s === null ? '#5b4048' : '#8be0f2'}"/><path d="M58 112h70l-50 114H58z" fill="#fff" opacity=".16"/>
-<path d="${wave(s === null ? 0 : s, 62, 164, 138, 38)}" fill="none" stroke="#1d1216" stroke-width="4" stroke-linejoin="round"/>
-<text x="131" y="217" text-anchor="middle" font-size="14" font-weight="700" fill="#1d1216">${s === null ? '尚未檢查' : `noise = ${s.toFixed(1)}`}</text><circle cx="228" cy="132" r="9" fill="#dd3b28"/><circle cx="228" cy="162" r="9" fill="#ffd9d0"/></g>
+    return `${caption(label)}<svg class="box" viewBox="0 30 800 300" role="img" aria-label="${label}">
+${room}
+${tv(s)}
+
 <ellipse cx="420" cy="282" rx="150" ry="13" fill="#1d1216" opacity=".4"/>
 <path d="M310 158h216l-22 28H332z" fill="#6b3a22"/>
 ${paper(334, 78, -8, 'noise.py', '#fff')}${paper(400, 58, 3, 'config.py', '#ffd9d0')}${paper(452, 88, 12, 'check.py', '#fff')}
@@ -175,13 +259,9 @@ ${paper(334, 78, -8, 'noise.py', '#fff')}${paper(400, 58, 3, 'config.py', '#ffd9
 <path d="M310 158l-34 30h-18l34-30zM526 158l32 24h18l-32-24z" fill="#efb982"/>
 <text x="398" y="212" text-anchor="middle" font-size="19" font-weight="700" fill="#1d1216" font-family="var(--mono)">noisebox</text>
 <path d="M340 228h116v34H340z" fill="#fff"/><circle cx="350" cy="245" r="4" fill="#d79a63"/><text x="402" y="250" text-anchor="middle" font-size="15" font-weight="700" fill="#1d1216" font-family="var(--mono)">${solved ? short(world.pinned.sha) : '編號 ?'}</text>
-<g transform="translate(668 0)"><ellipse cx="0" cy="284" rx="78" ry="11" fill="#1d1216" opacity=".4"/>
-<path d="M-62 284c-6-70 0-118 30-134h64c30 16 36 64 30 134z" fill="#33212a"/><path d="M0 150h32c30 16 36 64 30 134H18z" fill="#1d1216"/><path d="M-22 150 0 186l22-36z" fill="#fff"/><path d="M-5 166h10l5 50-10 14-10-14z" fill="#dd3b28"/>
-<path d="M-30 92c0-34 60-34 60 0v26c0 38-60 38-60 0z" fill="#f3b28f"/><path d="M8 68c14 4 22 12 22 24v26c0 18-14 28-28 28 10-22 14-52 6-78z" fill="#d98c66"/>
-<path d="M-66 84h132c-6 10-126 10-132 0z" fill="#1d1216"/><path d="M-38 84c0-46 14-52 38-44 24-8 38-2 38 44z" fill="#33212a"/><path d="M-38 74h76v10h-76z" fill="#dd3b28"/>
-<circle cx="-13" cy="104" r="4" fill="#1d1216"/><circle cx="13" cy="104" r="4" fill="#1d1216"/><path d="M-9 ${full ? 128 : 131}q9 ${full ? 8 : -6} 18 0" fill="none" stroke="#1d1216" stroke-width="4" stroke-linecap="round"/>
-<path d="M-50 196c-26 14-44 10-60-8" stroke="#33212a" stroke-width="24" fill="none" stroke-linecap="round"/><circle cx="-112" cy="182" r="12" fill="#f3b28f"/><path d="m-112 180-10-28" stroke="#1d1216" stroke-width="8" stroke-linecap="round"/><circle cx="-131" cy="126" r="28" fill="#8be0f2" fill-opacity=".45" stroke="#1d1216" stroke-width="7"/></g>
-<text x="24" y="36" font-size="21" font-weight="900" fill="#fff">${label}</text></svg>`;
+${detective(668, 0, full)}
+
+</svg>`;
   }
 
   function lineupScene() {
@@ -203,7 +283,7 @@ ${paper(334, 78, -8, 'noise.py', '#fff')}${paper(400, 58, 3, 'config.py', '#ffd9
     const tip = here >= 0 && caught < 0 ? `${small ? '藍色：現在' : '藍色：你現在看的版本'}（第 ${here + 1} 個）` : caught >= 0 ? world.culprit.msg : '左上最舊，右下最新';
     return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${label}。${tip}"><path d="M0 0h${W}v${H}H0z" fill="var(--red)"/>${bars}<text x="16" y="34" font-size="${small ? 19 : 22}" font-weight="900" fill="#fff">${label}</text><text x="${W - 16}" y="33" text-anchor="end" font-size="${small ? 13 : 15}" fill="#fff">${tip}</text>${figs}</svg>`;
   }
-  function drawScene() { $('scene').innerHTML = lv().id === 'box' ? boxScene() : lineupScene(); }
+  function drawScene() { $('scene').innerHTML = { trace: traceScene, desk: deskScene, lineup: lineupScene, box: boxScene }[lv().id](); }
 
   // ---------- 流程 ----------
   const bottom = () => { $('screen').scrollTop = $('screen').scrollHeight; };
@@ -212,13 +292,15 @@ ${paper(334, 78, -8, 'noise.py', '#fff')}${paper(400, 58, 3, 'config.py', '#ffd9
   function open(id) {
     state.level = id;
     const l = lv(), p = play();
-    world = build(p.round); w = new World(world.remotes); seen = {};
+    const first = !p.v;
+    world = build(p.round, { early: l.early && !first, firstVersion: first }); w = new World(world.remotes); seen = {};
     $('screen').replaceChildren();
-    l.setup.forEach(c => w.run(c)); w.history = [];
-    say(l.id === 'box' ? '輸入指令開始調查，不知道能用什麼就輸入 help。第一步已經幫你填好，按 Enter 就行。' : '專案已經抓好了。第一步已經幫你填好，按 Enter 就行。');
+    (first && l.firstSetup || l.setup).forEach(c => w.run(c)); w.history = [];
+    l.prepare?.(w);
+    say(l === LEVELS[0] ? '輸入指令開始調查，不知道能用什麼就輸入 help。第一步已經幫你填好，按 Enter 就行。' : '第一步已經幫你填好，按 Enter 就行。');
     p.cmds.forEach(c => run(c, { silent: true }));
     hist = p.cmds.length;
-    $('cmd').value = p.cmds.length ? '' : l.start;
+    $('cmd').value = p.cmds.length ? '' : first && l.firstSetup ? 'cd vendor/noisebox' : l.start;
     drawTabs(); drawBrief(); drawAnswer(); refresh(); save();
   }
 
@@ -228,7 +310,9 @@ ${paper(334, 78, -8, 'noise.py', '#fff')}${paper(400, 58, 3, 'config.py', '#ffd9
     $('cmd').value = '';
     const p = play();
     p.cmds.push(line); hist = p.cmds.length;
+    const was = p.solved;
     run(line); save(); refresh();
+    if (lv().goals) { drawAnswer(); drawTabs(); if (p.solved && !was) $('answer').scrollIntoView({ block: 'nearest' }); }
   }
   function recall(step) {
     const c = play().cmds;

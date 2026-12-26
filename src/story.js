@@ -68,7 +68,7 @@ sys.exit(1)
     ['ray', 'Round to one decimal', rep('config.py', 'ROUND_TO = 0', 'ROUND_TO = 1')],
     ['mina', 'Add median helper', add('stats.py', '\n\ndef median(xs):\n    ys = sorted(xs)\n    return ys[len(ys) // 2]\n')],
     ['wen', 'Update changelog', add('CHANGELOG.md', '\n## Unreleased\n- stats helpers\n')],
-    ['ray', 'Add debug switch for noise', rep('noise.py', 'def noise_scale():\n', 'DEBUG = False\n\n\ndef noise_scale():\n    if DEBUG:\n        return 0.0\n')],
+    ['ray', 'Make local testing easier', rep('noise.py', 'def noise_scale():\n', 'DEBUG = False\n\n\ndef noise_scale():\n    if DEBUG:\n        return 0.0\n')],
     ['zhe', 'Explain sensitivity in README', add('README.md', '\n## Sensitivity\n\nHow much one person can change a count.\n')],
     ['mina', 'Add docstring to mean', rep('stats.py', 'def mean(xs):\n', 'def mean(xs):\n    """Average of xs, 0.0 if empty."""\n')],
     ['wen', 'Add percent format', add('fmt.py', '\n\ndef percent(x):\n    return f"{x * 100:.1f}%"\n')],
@@ -76,7 +76,7 @@ sys.exit(1)
     ['zhe', 'Name the noise function in README', add('README.md', '\n## Use\n\nCall `add_noise(value)` once per published number.\n')],
     ['wen', 'Switch default language to zh', rep('config.py', 'LANG = "en"', 'LANG = "zh"')],
     ['mina', 'Add docstring to median', rep('stats.py', 'def median(xs):\n', 'def median(xs):\n    """Upper median of xs."""\n')],
-    ['ray', 'Remove debug switch for noise', rep('noise.py', 'DEBUG = False\n\n\ndef noise_scale():\n    if DEBUG:\n        return 0.0\n', 'def noise_scale():\n')],
+    ['ray', 'Clean up noise module', rep('noise.py', 'DEBUG = False\n\n\ndef noise_scale():\n    if DEBUG:\n        return 0.0\n', 'def noise_scale():\n')],
     ['zhe', 'Add docstring to add_noise', rep('noise.py', 'def add_noise(value):\n', 'def add_noise(value):\n    """Return value plus fresh noise."""\n')],
     ['wen', 'List helpers in changelog', add('CHANGELOG.md', '- percent format\n')],
     ['mina', 'Add total helper', add('stats.py', '\n\ndef total(xs):\n    return sum(xs)\n')],
@@ -132,10 +132,14 @@ sys.exit(1)
     return list;
   }
 
-  // round 0 是第一次玩；之後每次換位置、換手法
-  function build(round = 0) {
+  // 第一版存檔裡記著當時的 commit 編號，所以保留當時的訊息
+  const FIRST_VERSION = { 'Make local testing easier': 'Add debug switch for noise', 'Clean up noise module': 'Remove debug switch for noise' };
+
+  // round 0 是第一次玩；之後每次換位置、換手法。
+  // early: 報表用的那個版本就是當時最新的，後面 3 個 commit 還不存在。
+  function build(round = 0, { early = false, firstVersion = false } = {}) {
     const culprit = CULPRITS[round % CULPRITS.length], slot = SLOTS[round % SLOTS.length];
-    const mid = MIDDLE.slice();
+    const mid = MIDDLE.map(([who, msg, ...edits]) => [who, (firstVersion && FIRST_VERSION[msg]) || msg, ...edits]);
     mid.splice(slot, 0, [culprit.who, culprit.msg, culprit.edit]);
     const box = chain([...BEFORE, ...mid, ...AFTER], Date.UTC(2026, 9, 1, 2, 10) / 1000, 100000);
     const good = box[BEFORE.length - 1], pinned = box[BEFORE.length + mid.length - 1];
@@ -160,19 +164,109 @@ print("OK to publish" if scale > 0 else "WARNING: these are the raw numbers!")
       ['wen', 'Add November report', put('reports/2026-11.md', '# November 2026\n\nPublished with noise.\n')],
     ], Date.UTC(2026, 10, 27, 1, 30) / 1000, 86400);
     const target = box[BEFORE.length + slot];
+    const touched = box.filter(c => c.parent && /DEBUG/.test(c.files['noise.py']) !== /DEBUG/.test(c.parent.files['noise.py'] || ''));
     return {
-      culprit, target, good, pinned, box, report,
+      culprit, target, switchOn: touched[0], switchOff: touched[1], good, pinned, box, report,
       suspects: box.slice(BEFORE.length, BEFORE.length + mid.length),
-      remotes: { [URLS.report]: { tip: report[report.length - 1], tags: {} }, [URLS.noisebox]: { tip: box[box.length - 1], tags: { 'v1.0': good } } },
+      remotes: { [URLS.report]: { tip: report[report.length - 1], tags: {} }, [URLS.noisebox]: { tip: early ? pinned : box[box.length - 1], tags: { 'v1.0': good } } },
     };
   }
 
   // ---------- 關卡 ----------
+  // 順序跟著一般學 git 的進度：看歷史 → branch → 除錯 → 多個 repo
   const LEVELS = [
     {
-      id: 'box', name: '空的證物箱',
-      story: ['白噪研究室每個月公布訪客統計。公布前一定要加雜訊，才不會洩漏任何一個人的行蹤。',
-        '但 11 月的報表，公布的竟然就是原始數字。加雜訊的程式放在另一個 repo，叫 noisebox。你把報表專案抓下來，打開裝著 noisebox 的資料夾，裡面是空的。'],
+      id: 'trace', name: '消失的那一行', learn: 'git log、git show、git log -S', early: true,
+      story: ['白噪研究室每個月公布訪客統計。公布前一定要加雜訊，才不會洩漏任何一個人的行蹤。但 11 月公布的竟然就是原始數字，加雜訊的套件 noisebox 出了問題。',
+        'Mina 記得 Ray 以前在 noise.py 加過一個 DEBUG 開關，打開就沒有雜訊。Ray 說他早就拿掉了。現在的檔案裡確實找不到 DEBUG，但沒有人記得是哪一次改的。'],
+      task: '找出把 DEBUG 開關拿掉的 commit，證明 Ray 說的是真的。',
+      setup: [`git clone ${URLS.noisebox}`, 'cd noisebox'],
+      start: 'git log --oneline',
+      hints: [
+        'commit 訊息只是作者寫的一句話，不一定會提到 DEBUG。要找的是「內容曾經有這個字、後來沒有了」的地方。',
+        'git log -S 後面接一段文字，會列出讓這段文字「變多或變少」的 commit。加上去和拿掉都算。',
+        '輸入 git log -S DEBUG --oneline，會得到兩個 commit，上面的比較新。用 git show 接編號，看哪一個是拿掉的。',
+      ],
+      judge(sha, w) {
+        if (w.switchOff.sha.startsWith(sha)) return { ok: true };
+        if (w.switchOn.sha.startsWith(sha)) return { msg: '這是加上開關的 commit。要找的是後來拿掉它的那一個。' };
+        const c = w.box.find(x => x.sha.startsWith(sha));
+        return { msg: c ? '這個 commit 沒有動到 DEBUG 開關。用 git show 看看它改了什麼。' : '找不到這個編號，檢查一下有沒有貼錯。' };
+      },
+      quiz: {
+        title: '該用哪一種 log？',
+        items: [
+          { q: '想知道某個設定值是什麼時候出現在程式裡的。', a: ['git log -S 設定值', 'git log --grep=設定值', 'git log -- 檔名'], ok: 0,
+            why: '-S 找的是檔案內容。--grep 找的是 commit 訊息，作者沒寫就找不到。' },
+          { q: '想看 noise.py 一路以來被誰改過。', a: ['git log -S noise.py', 'git log -- noise.py', 'git show noise.py'], ok: 1,
+            why: '-- 後面接檔名，就只列出改過這個檔案的 commit。加上 -p 還會附上每次改了什麼。' },
+          { q: '只記得訊息裡寫過 changelog。', a: ['git log -S changelog', 'git log -- changelog', 'git log --grep=changelog'], ok: 2,
+            why: '找訊息用 --grep，找內容用 -S，找檔案用 --。' },
+        ],
+      },
+      wrap: 'Ray 是清白的：開關早就拿掉了，雜訊卻還是沒有回來，兇手另有其人。檔案裡已經不見的東西，歷史裡都還在，git log -S 可以把它找出來。',
+    },
+    {
+      id: 'desk', name: '兩個現場', learn: 'branch 與 git worktree', early: true,
+      story: ['Wen 說 noisebox 發布 v1.0 時，雜訊明明是正常的。要相信這句話，最好親自在 v1.0 跑一次 check.py。',
+        '可是你的實驗正在 noisebox 資料夾裡跑，要跑到晚上。config.py 也改到一半，還沒 commit。這個資料夾現在不能切到別的版本。'],
+      task: '不動到手上的修改，在 v1.0 執行 check.py。',
+      setup: [`git clone ${URLS.noisebox}`, 'cd noisebox'],
+      prepare: w => w.edit('/home/you/noisebox', 'config.py', t => t.replace('EPSILON = 1.0', 'EPSILON = 0.5')),
+      start: 'git status',
+      hints: [
+        '直接 git checkout v1.0 的話，git 會擋下來，因為會蓋掉你改到一半的 config.py。你需要的是第二個資料夾。',
+        'git worktree add <資料夾> <版本> 會從同一個 repo 再開一個資料夾，停在你指定的版本。把它開在旁邊，例如 ../old。',
+        '依序輸入：git worktree add ../old v1.0，cd ../old，python3 check.py。看完後 cd ../noisebox，再 git worktree remove ../old。',
+      ],
+      goals(world, w) {
+        const good = world.good, added = w.log.some(e => e.add === good), ran = w.log.some(e => e.check === good && e.linked);
+        const main = w.repos.get('/home/you/noisebox');
+        return [
+          { text: '從同一個 repo 開出第二個資料夾，停在 v1.0', done: added || ran },
+          { text: '在那個資料夾執行 check.py', done: ran },
+          { text: '收掉臨時資料夾，手上的修改都還在', done: ran && main.shared.trees.length === 1 && main.edited.includes('config.py') },
+        ];
+      },
+      quiz: {
+        title: '需要開第二個資料夾嗎？',
+        items: [
+          { q: '訓練正在跑，你想同時在另一個 branch 改程式。', a: ['直接切 branch', '用 git worktree 開第二個資料夾', '等訓練跑完'], ok: 1,
+            why: '切 branch 會把資料夾裡的檔案換掉，跑到一半的程式可能讀到別的版本。開第二個資料夾就互不影響。' },
+          { q: '只想看一眼 v1.0 的 config.py 長什麼樣。', a: ['git show v1.0:config.py', 'git worktree add ../old v1.0', 'git checkout v1.0'], ok: 0,
+            why: '只看一個檔案，用 git show 版本:檔名 最快，什麼都不用切換。要執行舊版程式時才需要資料夾。' },
+          { q: '你已經在 main 上，又執行 git worktree add ../b main，會怎麼樣？', a: ['兩個資料夾都在 main', 'main 會搬到新資料夾', 'git 會拒絕'], ok: 2,
+            why: '同一個 branch 同時只能在一個資料夾裡，否則兩邊各自 commit 會打架。給新資料夾開一個新 branch 就好。' },
+        ],
+      },
+      wrap: 'v1.0 確實有雜訊，所以東西是在那之後壞掉的。worktree 讓同一個 repo 同時攤開兩個版本，歷史和 branch 共用，不用重新 clone。用完記得 remove。',
+    },
+    {
+      id: 'lineup', name: '四十個嫌疑人', learn: 'git bisect', early: true,
+      story: ['現在的 noisebox 沒有雜訊，v1.0 有。從 v1.0 到現在，一共有 40 個 commit。',
+        '其中一個讓雜訊消失了。每個 commit 的訊息看起來都很無辜，也沒有人承認。noisebox 裡的 check.py 可以檢查「當下這個版本」有沒有雜訊。'],
+      task: '找出第一個讓雜訊消失的 commit。',
+      setup: [`git clone ${URLS.noisebox}`, 'cd noisebox'],
+      firstSetup: [`git clone --recurse-submodules ${URLS.report}`, 'cd dp-report'],     // 第一版存檔用的開場
+      start: 'python3 check.py',
+      hints: [
+        '不用一個一個查。如果中間那個 commit 是好的，兇手就在後半；是壞的，就在前半。每查一次，嫌疑人少一半。',
+        'git bisect 會幫你跳到中間。先 git bisect start，再告訴它現在是壞的（git bisect bad）、v1.0 是好的（git bisect good v1.0）。',
+        '每跳到一個 commit，就執行 python3 check.py。PASS 輸入 git bisect good，FAIL 輸入 git bisect bad，直到它說出 first bad commit。最後用 git show 看它改了什麼。',
+      ],
+      judge(sha, w) {
+        if (w.target.sha.startsWith(sha)) return { ok: true };
+        const i = w.suspects.findIndex(x => x.sha.startsWith(sha)), t = w.suspects.indexOf(w.target);
+        if (i >= 0) return { msg: i > t ? '這個 commit 的雜訊確實是壞的，但它不是第一個。在它之前就壞了。' : '這個 commit 還好好的，雜訊是在它之後才消失的。' };
+        if (w.good.sha.startsWith(sha)) return { msg: '這是 v1.0，雜訊正常。' };
+        return { msg: '嫌疑人名單裡沒有這個編號，檢查一下有沒有貼錯。' };
+      },
+      wrap: '二分搜尋查 40 個 commit，大約 5 到 6 次就夠；4,000 個也只要 12 次左右。條件是你有一個能判斷好壞的檢查，而且歷史是「之前都好、之後都壞」。',
+    },
+    {
+      id: 'box', name: '空的證物箱', learn: 'git submodule',
+      story: ['兇手抓到了。但公布原始數字的是報表專案 dp-report，它的加雜訊程式來自 noisebox 這個獨立的 repo。',
+        '你要確認報表用的是不是壞掉的版本。把報表專案抓下來，打開裝著 noisebox 的資料夾，裡面卻是空的。'],
       task: '把 noisebox 拿到手，再查出：報表現在用的是 noisebox 的哪一個 commit？',
       setup: [],
       start: `git clone ${URLS.report}`,
@@ -201,28 +295,7 @@ print("OK to publish" if scale > 0 else "WARNING: these are the raw numbers!")
             why: '拆開的話，每次改動都要動兩個 repo、更新一次指標。常一起改的東西就放一起。' },
         ],
       },
-      wrap: 'submodule 只是一個指標：主 repo 記下「哪個 repo 的哪個 commit」。所以 clone 完會是空的，也不會自動更新到最新版。',
-    },
-    {
-      id: 'lineup', name: '四十個嫌疑人',
-      story: ['報表用的 noisebox 確實壞了。它發布 v1.0 時有人驗過，雜訊正常。從那之後到現在，一共有 40 個 commit。',
-        '其中一個讓雜訊消失了。每個 commit 的訊息看起來都很無辜，也沒有人承認。noisebox 裡的 check.py 可以檢查「當下這個版本」有沒有雜訊。'],
-      task: '找出第一個讓雜訊消失的 commit。',
-      setup: [`git clone --recurse-submodules ${URLS.report}`, 'cd dp-report'],
-      start: 'cd vendor/noisebox',
-      hints: [
-        '不用一個一個查。如果中間那個 commit 是好的，兇手就在後半；是壞的，就在前半。每查一次，嫌疑人少一半。',
-        'git bisect 會幫你跳到中間。先 git bisect start，再告訴它現在是壞的（git bisect bad）、v1.0 是好的（git bisect good v1.0）。',
-        '每跳到一個 commit，就執行 python3 check.py。PASS 輸入 git bisect good，FAIL 輸入 git bisect bad，直到它說出 first bad commit。最後用 git show 看它改了什麼。',
-      ],
-      judge(sha, w) {
-        if (w.target.sha.startsWith(sha)) return { ok: true };
-        const i = w.suspects.findIndex(x => x.sha.startsWith(sha)), t = w.suspects.indexOf(w.target);
-        if (i >= 0) return { msg: i > t ? '這個 commit 的雜訊確實是壞的，但它不是第一個。在它之前就壞了。' : '這個 commit 還好好的，雜訊是在它之後才消失的。' };
-        if (w.good.sha.startsWith(sha)) return { msg: '這是 v1.0，雜訊正常。' };
-        return { msg: '嫌疑人名單裡沒有這個編號，檢查一下有沒有貼錯。' };
-      },
-      wrap: '二分搜尋查 40 個 commit，大約 5 到 6 次就夠；4,000 個也只要 12 次左右。條件是你有一個能判斷好壞的檢查，而且歷史是「之前都好、之後都壞」。',
+      wrap: 'submodule 只是一個指標：主 repo 記下「哪個 repo 的哪個 commit」。所以 clone 完會是空的，也不會自動更新到最新版。報表記的那個 commit 在兇手之後，這就是原始數字被公布的原因。',
     },
   ];
 

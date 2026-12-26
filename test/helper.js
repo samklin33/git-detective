@@ -65,7 +65,12 @@ function pair(round) {
     return mine;
   };
   const cd = d => { w.run(`cd ${d}`); assert.equal(w.code, 0); };
-  return { world, w, both, cd };
+  // 兩邊放進同一份未提交的修改
+  const edit = (repo, file, change) => {
+    w.edit(`${Shell.HOME}/${repo}`, file, change);
+    fs.writeFileSync(path.join(home, repo, file), w.repos.get(`${Shell.HOME}/${repo}`).dirty[file]);
+  };
+  return { world, w, both, cd, edit };
 }
 
 

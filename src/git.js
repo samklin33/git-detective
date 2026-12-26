@@ -1,6 +1,6 @@
 // 迷你 git：資料模型與 porcelain 指令。
 // commit / tree / blob 的 SHA-1 算法與真 git 相同，test/parity.test.js 會逐字比對輸出。
-// 前提：沙盒沒有編輯檔案的功能，所以工作目錄永遠等於 HEAD 的內容。
+// 沙盒沒有編輯檔案的指令；工作目錄 = HEAD 的內容，加上關卡預先放好的未提交修改（repo.dirty）。
 (function (root) {
   'use strict';
 
@@ -183,23 +183,32 @@
   // ---------- repo ----------
   class Repo {
     // origin: { tip, tags: { name: commit } }
-    constructor(origin, url, { path, parentRepo = null }) {
+    // linkedTo: 用 git worktree add 開出來的資料夾，和原 repo 共用 branch 與設定
+    constructor(origin, url, { path, parentRepo = null, linkedTo = null }) {
       this.origin = origin; this.url = url; this.path = path; this.parentRepo = parentRepo;
-      this.main = origin.tip; this.tags = origin.tags;
+      this.tip = origin.tip; this.tags = origin.tags;
+      this.linked = !!linkedTo;
+      this.shared = linkedTo ? linkedTo.shared : { branches: { main: origin.tip }, inited: false, trees: [] };
+      this.shared.trees.push(this);
       this.head = { branch: 'main' };
+      this.dirty = {};          // 還沒提交的修改 { 路徑: 內容 }
       this.bisect = null;
-      this.inited = false;      // submodule init 是否登記過
       this.sub = null;          // vendor/noisebox 的 clone
     }
-    get at() { return this.head.branch ? this.main : this.head.commit; }
-    get all() { return ancestors(this.main); }
+    get branches() { return this.shared.branches; }
+    get at() { return this.head.branch ? this.branches[this.head.branch] : this.head.commit; }
+    get all() { return ancestors(this.tip); }              // 歷史是一直線，origin/main 永遠最新
+    get work() { return { ...this.at.files, ...this.dirty }; }
+    get edited() { return Object.keys(this.dirty).filter(f => this.dirty[f] !== this.at.files[f]).sort(); }
+    usedBy(branch) { return this.shared.trees.find(t => t.head.branch === branch); }
 
     find(name) {
       const m = /^(.*?)((?:~\d*|\^)*)$/.exec(name);
       let c = null; const base = m[1];
       if (base === 'HEAD' || base === '@') c = this.at;
-      else if (['main', 'origin/main', 'origin/HEAD', 'origin', 'refs/heads/main'].includes(base)) c = this.main;
       else if (this.tags[base]) c = this.tags[base];
+      else if (Object.hasOwn(this.branches, base.replace(/^refs\/heads\//, ''))) c = this.branches[base.replace(/^refs\/heads\//, '')];
+      else if (['origin/main', 'origin/HEAD', 'origin'].includes(base)) c = this.tip;
       else if (/^[0-9a-f]{4,40}$/.test(base)) {
         const hit = this.all.filter(x => x.sha.startsWith(base));
         if (hit.length === 1) c = hit[0];
@@ -216,9 +225,10 @@
     }
     deco(c) {
       const d = [];
-      if (c === this.at) d.push(this.head.branch ? 'HEAD -> main' : 'HEAD');
+      if (c === this.at) d.push(this.head.branch ? `HEAD -> ${this.head.branch}` : 'HEAD');
       for (const t of Object.keys(this.tags)) if (this.tags[t] === c) d.push(`tag: ${t}`);
-      if (c === this.main) { d.push('origin/main', 'origin/HEAD'); if (!this.head.branch) d.push('main'); }
+      if (c === this.tip) d.push('origin/main', 'origin/HEAD');
+      for (const b of Object.keys(this.branches).sort().reverse()) if (this.branches[b] === c && b !== this.head.branch) d.push(b);
       return d.length ? ` (${d.join(', ')})` : '';
     }
     describe(c) {
@@ -334,7 +344,7 @@
       if (bad) throw unsupported(`git diff ${bad}`);
       let { revs, paths } = splitPaths(repo, ctx.cwd, args.filter(a => !flags.includes(a)));
       if (revs[0] && revs[0].includes('..')) revs = revs[0].split(/\.{2,3}/).map(r => r || 'HEAD');
-      const work = { ...repo.at.files };
+      const work = repo.work;
       if (repo.sub && repo.pin) work['vendor/noisebox'] = { gitlink: repo.sub.at.sha };
       const a = revs[0] ? repo.rev(revs[0]).files : repo.at.files;
       const b = revs[1] ? repo.rev(revs[1]).files : work;
@@ -343,13 +353,13 @@
 
     status(repo, args) {
       if (args.length) throw unsupported(`git status ${args[0]}`);
-      const out = repo.head.branch ? ['On branch main', "Your branch is up to date with 'origin/main'.", ''] : [`HEAD detached at ${repo.head.label}`];
+      const out = repo.head.branch ? [`On branch ${repo.head.branch}`, ...upstream(repo), ...(repo.head.branch === 'main' ? [''] : [])] : [repo.head.label ? `HEAD detached at ${repo.head.label}` : 'Not currently on any branch.'];
       if (repo.bisect) {
         out.push(`You are currently bisecting, started from branch '${repo.bisect.from.branch || short(repo.bisect.from.commit.sha)}'.`, '  (use "git bisect reset" to get back to the original branch)', '');
       }
-      if (repo.subMoved) {
+      if (repo.subMoved || repo.edited.length) {
         out.push('Changes not staged for commit:', '  (use "git add <file>..." to update what will be committed)', '  (use "git restore <file>..." to discard changes in working directory)',
-          '\tmodified:   vendor/noisebox (new commits)', '', 'no changes added to commit (use "git add" and/or "git commit -a")');
+          ...repo.edited.map(f => `\tmodified:   ${f}`), ...(repo.subMoved ? ['\tmodified:   vendor/noisebox (new commits)'] : []), '', 'no changes added to commit (use "git add" and/or "git commit -a")');
       } else out.push('nothing to commit, working tree clean');
       return out;
     },
@@ -358,15 +368,27 @@
     switch(repo, args) { return move(repo, args, 'switch'); },
 
     branch(repo, args) {
-      const bad = args.find(a => !['-a', '--all', '-r', '-v', '--list', '--show-current'].includes(a));
+      const flags = args.filter(a => a.startsWith('-')), names = args.filter(a => !a.startsWith('-'));
+      const bad = flags.find(a => !['-a', '--all', '-r', '--list', '--show-current', '-d', '-D', '--delete'].includes(a));
       if (bad) throw unsupported(`git branch ${bad}`);
-      if (args.includes('--show-current')) return repo.head.branch ? ['main'] : [];
-      const v = args.includes('-v') ? ` ${line1(repo.main)}` : '';
-      if (v) throw unsupported('git branch -v');
+      if (flags.includes('--show-current')) return repo.head.branch ? [repo.head.branch] : [];
+      if (flags.some(f => ['-d', '-D', '--delete'].includes(f))) {
+        if (!names.length) throw new GitError('fatal: branch name required');
+        return names.map(n => {
+          if (!Object.hasOwn(repo.branches, n)) throw new GitError(`error: branch '${n}' not found`, 1);
+          const used = repo.usedBy(n);
+          if (used) throw new GitError(`error: cannot delete branch '${n}' used by worktree at '${used.path}'`, 1);
+          const c = repo.branches[n];
+          if (!flags.includes('-D') && !isAncestor(c, repo.at)) throw new GitError(`error: the branch '${n}' is not fully merged.\nIf you are sure you want to delete it, run 'git branch -D ${n}'`, 1);
+          delete repo.branches[n];
+          return `Deleted branch ${n} (was ${short(c.sha)}).`;
+        });
+      }
+      if (names.length && !flags.includes('--list')) { newBranch(repo, names[0], names[1]); return []; }
       const out = [];
       if (!args.includes('-r')) {
-        if (!repo.head.branch) out.push(repo.bisect ? `* (no branch, bisect started on ${repo.bisect.from.branch || short(repo.bisect.from.commit.sha)})` : `* (HEAD detached at ${repo.head.label})`);
-        out.push(`${repo.head.branch ? '*' : ' '} main`);
+        if (!repo.head.branch) out.push(repo.bisect ? `* (no branch, bisect started on ${repo.bisect.from.branch || short(repo.bisect.from.commit.sha)})` : repo.head.label ? `* (HEAD detached at ${repo.head.label})` : '* (no branch)');
+        for (const b of Object.keys(repo.branches).sort()) out.push(`${b === repo.head.branch ? '*' : repo.usedBy(b) ? '+' : ' '} ${b}`);
       }
       const p = args.includes('-r') ? '' : 'remotes/';
       if (args.some(a => ['-a', '--all', '-r'].includes(a))) out.push(`  ${p}origin/HEAD -> origin/main`, `  ${p}origin/main`);
@@ -417,7 +439,7 @@
       const flags = args.filter(a => a.startsWith('-'));
       if (!repo.at.files[P]) return [];
       const url = /url = (.*)/.exec(repo.at.files['.gitmodules'])[1];
-      const register = () => { if (repo.inited) return []; repo.inited = true; return [`Submodule '${P}' (${url}) registered for path '${P}'`]; };
+      const register = () => { if (repo.shared.inited) return []; repo.shared.inited = true; return [`Submodule '${P}' (${url}) registered for path '${P}'`]; };
       if (sub === 'status') {
         if (!repo.sub) return [`-${repo.pin} ${P}`];
         const c = repo.sub.at;
@@ -429,13 +451,13 @@
         if (bad) throw unsupported(`git submodule update ${bad}`);
         const named = args.slice(1).some(a => !a.startsWith('-'));
         const out = flags.includes('--init') ? register() : [];
-        if (!repo.inited) return named ? [`Submodule path '${P}' not initialized`, "Maybe you want to use 'update --init'?"] : [];
+        if (!repo.shared.inited) return named ? [`Submodule path '${P}' not initialized`, "Maybe you want to use 'update --init'?"] : [];
         const fresh = !repo.sub;
         if (fresh) {
           out.push(`Cloning into '${repo.path}/${P}'...`);
           repo.sub = ctx.world.clone(url, `${repo.path}/${P}`, repo);
         }
-        const target = flags.includes('--remote') ? repo.sub.main : repo.sub.find(repo.pin);
+        const target = flags.includes('--remote') ? repo.sub.tip : repo.sub.find(repo.pin);
         if (fresh || repo.sub.at !== target) {
           repo.sub.head = { commit: target, label: short(target.sha) };
           out.push(`Submodule path '${P}': checked out '${target.sha}'`);
@@ -467,7 +489,7 @@
         repo.bisect = null;
         if (rest[0]) { const c = repo.rev(rest[0]); repo.head = { commit: c, label: rest[0] }; } else repo.head = b.from;
         const out = detached && prev !== repo.at ? [`Previous HEAD position was ${line1(prev)}`] : [];
-        if (repo.head.branch) out.push(...(detached ? ["Switched to branch 'main'"] : ["Already on 'main'"]), "Your branch is up to date with 'origin/main'.");
+        if (repo.head.branch) out.push(`${detached ? 'Switched to branch' : 'Already on'} '${repo.head.branch}'`, ...upstream(repo));
         else out.push(`HEAD is now at ${line1(repo.at)}`);
         return out;
       }
@@ -515,7 +537,7 @@
     const cleared = new Set(b.good.flatMap(ancestors));
     const left = ancestors(b.bad).filter(c => !cleared.has(c)).reverse();     // 舊 → 新，最後一個是 bad
     if (!left.length) throw new GitError(`${b.bad.sha} was both good and bad`, 1);
-    const go = c => { repo.head = { commit: c, label: c.sha.slice(0, 7) }; };
+    const go = c => { keepEdits(repo, c); repo.head = { commit: c, label: c.sha.slice(0, 7) }; };
     if (left.length === 1) {
       const c = left[0];
       if (!b.found) b.log.push(`# first bad commit: [${c.sha}] ${c.msg}`);
@@ -536,7 +558,102 @@
     '  git switch -c <new-branch-name>', '', 'Or undo this operation with:', '', '  git switch -', '',
     'Turn off this advice by setting config variable advice.detachedHead to false', ''];
 
+  const upstream = repo => (repo.head.branch === 'main' ? ["Your branch is up to date with 'origin/main'."] : []);
+
+  // 切換版本前，確認不會蓋掉還沒提交的修改
+  function keepEdits(repo, target) {
+    const hit = repo.edited.filter(f => target.files[f] !== repo.at.files[f]);
+    if (hit.length) throw new GitError(['error: Your local changes to the following files would be overwritten by checkout:', ...hit.map(f => `\t${f}`), 'Please commit your changes or stash them before you switch branches.', 'Aborting'].join('\n'), 1);
+  }
+
+  function newBranch(repo, name, start = 'HEAD') {
+    if (/^-|\.\.|[\s~^:?*[\\]|\/$|\.lock$/.test(name)) throw new GitError(`fatal: '${name}' is not a valid branch name`);
+    if (Object.hasOwn(repo.branches, name)) throw new GitError(`fatal: a branch named '${name}' already exists`);
+    if (start.startsWith('origin')) throw unsupported('從 origin 的 branch 開新 branch');
+    const c = repo.find(start);
+    if (!c) throw new GitError(`fatal: not a valid object name: '${start}'`);
+    repo.branches[name] = c;
+    return c;
+  }
+
+  commands.worktree = function (repo, args, ctx) {
+    const [sub, ...rest] = args, flags = rest.filter(a => a.startsWith('-'));
+    const trees = repo.shared.trees, world = ctx.world;
+    if (sub === 'list') {
+      if (flags.length) throw unsupported(`git worktree list ${flags[0]}`);
+      const w = Math.max(...trees.map(t => t.path.length));
+      return trees.slice(0, 1).concat(trees.slice(1).sort((a, b) => (a.path < b.path ? -1 : 1)))
+        .map(t => `${t.path.padEnd(w + 1)} ${short(t.at.sha)} ${t.head.branch ? `[${t.head.branch}]` : '(detached HEAD)'}`);
+    }
+    if (sub === 'add') {
+      let name = null; const pos = [];
+      for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === '-b') name = rest[++i];
+        else if (rest[i] === '--detach' || rest[i] === '-d') continue;
+        else if (rest[i].startsWith('-')) throw unsupported(`git worktree add ${rest[i]}`);
+        else pos.push(rest[i]);
+      }
+      const detach = flags.includes('--detach') || flags.includes('-d'), [dir, from] = pos;
+      if (!dir) throw unsupported('沒有寫資料夾的 git worktree add。寫法是 git worktree add <資料夾> <版本>');
+      const path = world.resolve(dir, ctx.cwd), base = path.split('/').pop();
+      const exists = world.repos.has(path) || world.stat(path);
+      if (!exists && !world.isTop(path)) throw new GitError(`【沙盒】請把資料夾開在 repo 外面，例如 ../${base}。放進 repo 裡，git status 會把它當成一堆沒追蹤的檔案。`, 1);
+      const has = n => Object.hasOwn(repo.branches, n);
+      const c = repo.find(from || 'HEAD');
+      if (!c) throw new GitError(`fatal: invalid reference: ${from}`);
+      let head, says;
+      const taken = n => { const u = repo.usedBy(n); if (u) throw new GitError(`fatal: '${n}' is already used by worktree at '${u.path}'`); };
+      if (name || (!from && !detach && !has(base))) {
+        const n = name || base;
+        says = `Preparing worktree (new branch '${n}')`;
+        try { newBranch(repo, n, from); } catch (e) { throw new GitError(`${says}\n${e.message}`, 255); }
+        head = { branch: n };
+      } else if (!detach && (from ? has(from) : true)) {
+        const n = from || base;
+        says = `Preparing worktree (checking out '${n}')`;
+        try { taken(n); } catch (e) { throw new GitError(`${says}\n${e.message}`, e.code); }
+        head = { branch: n };
+      } else { says = `Preparing worktree (detached HEAD ${short(c.sha)})`; head = { commit: c, label: null }; }      // 真 git 在這裡也不記來源
+      if (exists) throw new GitError(`${says}\nfatal: '${dir}' already exists`);
+      const t = world.link(repo, path); t.head = head;
+      world.log.push({ add: t.at, path });
+      return [says, `HEAD is now at ${line1(t.at)}`];
+    }
+    if (sub === 'remove') {
+      const force = flags.some(f => f === '--force' || f === '-f');
+      const bad = flags.find(f => !['--force', '-f'].includes(f));
+      if (bad) throw unsupported(`git worktree remove ${bad}`);
+      const dir = rest.find(a => !a.startsWith('-'));
+      if (!dir) throw unsupported('沒有寫資料夾的 git worktree remove');
+      const path = world.resolve(dir, ctx.cwd), t = trees.find(x => x.path === path);
+      if (!t) throw new GitError(`fatal: '${dir}' is not a working tree`);
+      if (!t.linked) throw new GitError(`fatal: '${dir}' is a main working tree`);
+      if (!force && t.sub) throw new GitError('fatal: working trees containing submodules cannot be moved or removed');
+      if (world.cwd === path || world.cwd.startsWith(path + '/')) throw new GitError('【沙盒】你正站在這個資料夾裡。先 cd 回原本的資料夾，再把它收掉。', 1);
+      trees.splice(trees.indexOf(t), 1);
+      for (const p of [...world.repos.keys()]) if (p === path || p.startsWith(path + '/')) world.repos.delete(p);
+      world.log.push({ remove: path });
+      return [];
+    }
+    if (sub === 'prune') return [];
+    throw unsupported(sub ? `git worktree ${sub}` : '沒有寫動作的 git worktree。可以用 add、list、remove');
+  };
+
   function move(repo, args, verb) {
+    const make = args.findIndex(a => ['-b', '-c', '--create'].includes(a) && a !== (verb === 'switch' ? '-b' : '-c'));
+    if (make >= 0) {
+      const [name, start, ...more] = args.slice(make + 1);
+      if (!name) throw new GitError(`error: switch \`${verb === 'switch' ? 'c' : 'b'}' requires a value`, 129);
+      if (make > 0 || more.length || (start || '').startsWith('-')) throw unsupported(`這種 git ${verb} 寫法`);
+      const c = repo.find(start || 'HEAD');
+      if (!c) throw new GitError(verb === 'switch' ? `fatal: invalid reference: ${start}` : `fatal: '${start}' is not a commit and a branch '${name}' cannot be created from it`);
+      if (Object.hasOwn(repo.branches, name)) throw new GitError(`fatal: a branch named '${name}' already exists`);
+      keepEdits(repo, c);
+      const was = repo.head, wasAt = repo.at;
+      newBranch(repo, name, start);
+      repo.head = { branch: name }; repo.prev = was;
+      return [...(start ? carried(repo) : []), ...(!was.branch && wasAt !== c ? [`Previous HEAD position was ${line1(wasAt)}`] : []), `Switched to a new branch '${name}'`];
+    }
     const flags = args.filter(a => a.startsWith('-') && a !== '-'), rest = args.filter(a => !flags.includes(a));
     const detach = flags.includes('--detach') || flags.includes('-d');
     const bad = flags.find(f => !['--detach', '-d'].includes(f));
@@ -545,7 +662,11 @@
     if (rest.length > 1) throw unsupported(`git ${verb} 還原檔案`);
     let next;
     if (name === '-') { if (!repo.prev) throw new GitError(verb === 'switch' ? 'fatal: invalid reference: @{-1}' : "error: pathspec '-' did not match any file(s) known to git", 1); next = repo.prev; if (next.commit) name = next.commit.sha; }
-    else if (name === 'main' && !detach) next = { branch: 'main' };
+    else if (Object.hasOwn(repo.branches, name) && !detach) {
+      const u = repo.usedBy(name);
+      if (u && u !== repo) throw new GitError(`fatal: '${name}' is already used by worktree at '${u.path}'`);
+      next = { branch: name };
+    }
     else {
       const c = repo.find(name);
       if (!c) throw new GitError(verb === 'switch' ? `fatal: invalid reference: ${name}` : `error: pathspec '${name}' did not match any file(s) known to git`, verb === 'switch' ? 128 : 1);
@@ -556,13 +677,16 @@
       next = { commit: c, label: repo.tags[name] || name.startsWith('origin') ? name : short(c.sha) };
     }
     const was = repo.head, wasAt = repo.at;
+    keepEdits(repo, next.branch ? repo.branches[next.branch] : next.commit);
     repo.head = next; repo.prev = was;
-    const out = repo.subMoved ? ['M\tvendor/noisebox'] : [];
+    const out = carried(repo);
     if (!was.branch && wasAt !== repo.at) out.push(`Previous HEAD position was ${line1(wasAt)}`);
-    if (next.branch) out.push(was.branch ? "Already on 'main'" : "Switched to branch 'main'", "Your branch is up to date with 'origin/main'.");
+    if (next.branch) out.push(`${was.branch === next.branch ? 'Already on' : 'Switched to branch'} '${next.branch}'`, ...upstream(repo));
     else { if (was.branch && !detach) out.push(...DETACHED(name)); out.push(`HEAD is now at ${line1(next.commit)}`); }
     return out;
   }
+
+  const carried = repo => [...repo.edited, ...(repo.subMoved ? ['vendor/noisebox'] : [])].map(f => `M\t${f}`);
 
   root.Git = { sha1, hashBlob, makeCommit, Repo, GitError, commands, unsupported, ancestors, isAncestor, isLink, short, treeEntries };
 })(typeof window === 'undefined' ? globalThis : window);
